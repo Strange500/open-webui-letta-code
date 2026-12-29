@@ -4,7 +4,7 @@ A server-side manifold Pipe for a **single-owner** installation with a persisten
 
 ## Nix package
 
-Run `nix build` to install the two Python sources into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime and aiohttp. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
+Run `nix build` to install the two Python sources and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp and Pydantic 2. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
 
 Use `inputs.open-webui-letta-code.url = "github:Strange500/open-webui-letta-code";` and `inputs.open-webui-letta-code.inputs.nixpkgs.follows = "nixpkgs";` in a consuming flake. Reference `inputs.open-webui-letta-code.packages.${system}.default` for the package. Update just this input with `nix flake update open-webui-letta-code`. The flake exposes x86_64-linux and aarch64-linux outputs. CI exercises x86_64-linux, including the upstream Linux x86_64 wheel.
 
@@ -19,11 +19,35 @@ Tested protocol target [Letta Code 0.34.12](https://github.com/letta-ai/letta-co
 
 The hook uses models/functions.py insert_new_function and update_function_by_id. It leaves other Functions alone and rejects a conflicting ID. The bulk sync route could remove other Functions. Function source executes inside WebUI with the same privileges as the application. Always pin and review changes.
 
+## Permission presets
+
+Open chat controls → Valves → Functions → Personnel. Save the user settings. WebUI injects them on the next request across all Personnel models and chats for that user. Chat messages and request body parameters cannot switch presets.
+
+| Requests handled by the Pipe | Prudent | Standard (default) | Autonome |
+| --- | --- | --- | --- |
+| Scoped Memory read | Auto | Auto | Auto |
+| Restricted research delegation, if enabled | Ask | Auto | Auto |
+| web_search, reading a workspace note, exact letta model list | Ask | Auto | Auto |
+| Exact pwd and date -u, additive Edit on workspace notes | Ask | Ask | Auto |
+| Other supported actions including full workers, Write, arbitrary commands and URL fetches | Ask | Ask | Ask |
+
+All presets negotiate strict mode for the parent. They apply to control requests Letta sends. They cannot mediate server-internal actions, pre-existing Letta policy or independent CLI sessions. Unknown requests, remote worker launches, repeated delegation IDs and excess launches are denied. Confirmation requires boolean true within 60 seconds. Refusal, missing confirmation and unsupported actions have separate labels. Raw arguments stay hidden. Decline any action whose scope is unclear.
+
+Bash and exec_command automation accepts only the exact strings above and an optional description. Notes are direct files named with letters, digits, underscores or hyphens and a .md or .txt suffix in /data/workspace. An additive edit retains the matched text and adds content after it once. These are argument checks. The Pipe cannot resolve symlinks inside the container. Keep the notes directory trusted and free of links, or use Prudent. Web searches may send query data to a provider.
+
+### Limited workers
+
+Install personnel-research.md read-only as $HOME/.letta/agents/personnel-research.md in Letta. Reserve this type name, including in project definitions. Restart Letta to refresh its discovery cache. Set PERSONNEL_RESEARCH=1 in WebUI only with this trusted worker installed. Otherwise delegation requires confirmation. No changes to the main agent or its memory are needed.
+
+Letta 0.34.12 starts children unrestricted. Automatic approvals use the native updated_input field to select the dedicated type for fresh general-purpose or personnel-research calls, preserving the prompt and requested model. Only inheritance and the four explicit Pipe profile IDs qualify. The child tool list allows web_search and fetch_webpage. Letta adds SendAgentMessage. No shell, file tools or nested Agent are requested. This is a tool filter, not an OS sandbox. Web tool availability depends on the local backend. Manually approving a broader worker can grant shell and write access without subsequent confirmation.
+
+The Pipe reserves up to two concurrent launches per chat turn, including batches awaiting their first snapshot. A matching tool_call_id moves a reservation to native state tracking. Missing snapshots conservatively retain the slot until the turn ends. Other chats and the CLI are independent. Switch off automatic delegation or select Prudent to require confirmation again.
+
 ## How a turn works
 
 * functions.py injects user, metadata, emitter and caller. Only saved admin-owned text chats are accepted. The Pipe checks the stored assistant placeholder and its user parent using Chats.get_chat_by_id_and_user_id. It walks the selected branch and ignores auxiliary tasks. A per-chat file lock covers the full turn. SQLite under DATA_DIR/personnel stores opaque chat keys, message and conversation IDs, profile and branch hashes. It stores no prompts or answers.
-* The WebSocket uses bearer authentication on /ws. app_server_info reports protocol_version 1 for this server, while the scoped commands and envelopes are defined in types/protocol_v2.ts. runtime_start subscribes and returns state before the reply when wait_for_replay is set. The Pipe rejects default scope, foreign agents, occupied runtimes and any permission mode other than standard.
-* Personnel inherits agent settings. Explicit profiles check list_models then require update_model to report conversation scope, expected handle and effort. A catalog entry does not guarantee subscription access. No provider fallback. Agent chooses its own worker models. The two-worker preference belongs to agent policy.
+* The WebSocket uses bearer authentication on /ws. app_server_info reports protocol_version 1 for this server, while the scoped commands and envelopes are defined in types/protocol_v2.ts. runtime_start subscribes and returns state before the reply when wait_for_replay is set. The Pipe rejects default scope, foreign agents, occupied runtimes and any permission mode other than strict.
+* Personnel inherits agent settings. Explicit profiles check list_models then require update_model to report conversation scope, expected handle and effort. A catalog entry does not guarantee subscription access. No provider fallback. Agent chooses its own worker models.
 * The Pipe sends one create_message and checks input_accepted. Only parent assistant_message text reaches the assistant output. Status events use curated labels. Tool arguments, reasoning, child results and raw errors are excluded. As with other chat clients, public assistant text itself is trusted. Keep secrets out of requests.
 * listener/process-services.ts routes snapshots and task notifications by parent scope. tools/impl/task.ts completes background agents and enqueues reports. The Pipe waits across turn_finished while children or notifications remain. Letta consumes its own queue and performs synthesis. No synthetic user follow-up, file polling or second inference by the Pipe. Silent memory work is excluded. Models are reported only when supplied in snapshots. Limits are 32 parent turns and 30 minutes. Prompt quality, provider access and tool availability still determine the answer.
 * Browser disconnect leaves WebUI's main.py create_run task alive. utils/middleware.py saves final output through Chats.upsert_message_to_chat_by_id_and_message_id. Reload the same chat to read it. This requires the WebUI process to remain running. Browser approval uses confirmation with a 60-second timeout and explicit boolean consent. Other results deny. Stop requests send abort_message. This does not guarantee cancellation of independent child processes.
@@ -36,4 +60,4 @@ An accepted WebSocket input can still fail during inference. The Pipe reports kn
 
 ## Verification
 
-Run the loopback tests with `PYTHONPATH=. python -B tests/test_pipe.py -v`. The workflow also verifies the official Linux wheel digest and runs `PYTHONPATH=. python -B tests/wheel.py letta_code/_payload`. Ten deterministic turns exercise the five profiles across a server restart. A separate disposable copy substitutes the deterministic executor with tests/delegate.js to exercise the real Agent tool, workers, queue and notification path. No inference provider is contacted. The tests do not boot the WebUI frontend or establish live OAuth or Internet search availability.
+Run the loopback tests with `PYTHONPATH=. python -B tests/test_pipe.py -v`. The workflow also verifies the official Linux wheel digest and runs `PYTHONPATH=. python -B tests/wheel.py letta_code/_payload`. Ten deterministic turns exercise the five profiles across a server restart. A separate disposable copy substitutes the deterministic executor with tests/delegate.js to exercise the real Agent tool, workers, queue and notification path. The test rejects any confirmation and checks both child processes for the restricted tool list and requested Luna ID. No inference provider is contacted. The tests do not boot the WebUI frontend or establish live OAuth or Internet search availability.

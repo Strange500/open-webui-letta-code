@@ -10,6 +10,7 @@
         target=$out/share/open-webui-letta-code
         install -Dm444 ${./pipe.py} "$target/pipe.py"
         install -Dm444 ${./register.py} "$target/register.py"
+        install -Dm444 ${./personnel-research.md} "$target/personnel-research.md"
         # WebUI loads Python source. Keep bytecode out of the installation.
         PYTHONPYCACHEPREFIX=$TMPDIR/pycache ${pkgs.python3}/bin/python -m py_compile "$target/"*.py
       '';
@@ -20,7 +21,7 @@
 
     checks = forLinux (system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      python = pkgs.python3.withPackages (ps: [ps.aiohttp]);
+      python = pkgs.python3.withPackages (ps: [ps.aiohttp ps.pydantic]);
       bridge = package pkgs;
     in {
       contract = pkgs.runCommand "letta-websocket-tests" {} ''

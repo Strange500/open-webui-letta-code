@@ -14,9 +14,10 @@ import time
 import uuid
 from contextlib import closing, suppress
 from pathlib import Path
+from typing import Literal
 
 import aiohttp
-
+from pydantic import BaseModel, Field
 
 URL = "ws://127.0.0.1:4500/ws"
 LIMIT = 1800
@@ -38,6 +39,10 @@ TOOLS = {
     "Bash": "Commande",
     "Edit": "Modification",
     "Write": "Écriture",
+    "Memory": "Mémoire",
+    "exec_command": "Commande",
+    "ApplyPatch": "Modification",
+    "apply_patch": "Modification",
     "memory": "Mémoire",
 }
 ACTIVE = {"pending", "running"}
@@ -288,7 +293,7 @@ async def start(ws, agent, cid):
         "runtime_start",
         agent_id=agent,
         **target,
-        mode="standard",
+        mode="strict",
         wait_for_replay=True,
         force_device_status=True,
         recover_approvals=False,
@@ -300,7 +305,7 @@ async def start(ws, agent, cid):
     state = snapshots[agent, actual]
     device = state["update_device_status"]["device_status"]
     require(
-        device["current_permission_mode"] == "standard"
+        device["current_permission_mode"] == "strict"
         and not device.get("is_processing")
         and not device.get("pending_control_requests")
         and not state["update_queue"]["queue"]
@@ -343,36 +348,165 @@ async def select(ws, runtime, response, profile):
     return f"{handle} {effort}".strip()
 
 
-async def approve(ws, event, call):
-    tool = event["request"].get("tool_name")
-    allowed = False
-    if call and tool in TOOLS and event["request"].get("subtype") == "can_use_tool":
-        with suppress(Exception):
-            async with asyncio.timeout(60):
-                allowed = (
-                    await call(
-                        {
-                            "type": "confirmation",
-                            "data": {
-                                "title": f"Letta · {tool}",
-                                "message": "Autoriser une fois ? Arguments masqués. Refusez si l’action est incertaine.",
-                            },
-                        }
-                    )
-                    is True
-                )
-    decision = {"behavior": "allow"} if allowed else {"behavior": "deny", "message": "Refus WebUI"}
-    await ws.send_json(
-        {
-            "type": "input",
-            "runtime": event["runtime"],
-            "payload": {
-                "kind": "approval_response",
-                "request_id": event["request_id"],
-                "decision": decision,
-            },
-        }
+WORKER = "personnel-research"
+DELEGATE = {"Agent", "Task"}
+MODEL_ID = re.compile(r"(?:openai/)?gpt-[0-9.]+-[a-z]+(?:-(?:low|medium|high|max|xhigh|none))?")
+NOTE = re.compile(r"/data/workspace/[A-Za-z0-9_-]+\.(?:md|txt)")
+
+
+class Preferences(BaseModel):
+    preset: Literal["Prudent", "Standard", "Autonome"] = Field(
+        default="Standard",
+        title="Permissions de Personnel",
+        description="Prudent demande confirmation hors lecture mémoire. Standard automatise recherche et lecture de notes. Autonome ajoute des commandes fixes et des éditions ciblées.",
     )
+    delegation: bool = Field(
+        default=True,
+        title="Délégation automatique limitée",
+        description="Hors mode Prudent, lancer jusqu’à deux agents de recherche par chat sans shell ni écriture. Les autres délégations demandent confirmation.",
+    )
+
+
+def automatic(tool, args, preset):
+    if tool == "Memory":
+        return True
+    if preset == "Prudent":
+        return False
+    if tool == "web_search":
+        return True
+    path = args.get("file_path")
+    note = isinstance(path, str) and NOTE.fullmatch(path)
+    if tool == "Read" and note:
+        return True
+    if tool in ("Bash", "exec_command"):
+        field = "cmd" if tool == "exec_command" else "command"
+        if set(args) - {field, "description"}:
+            return False
+        return args.get(field) == "letta model list" or (
+            preset == "Autonome" and args.get(field) in ("pwd", "date -u")
+        )
+    if preset != "Autonome":
+        return False
+    if tool == "Edit" and note:
+        old, new = args.get("old_string"), args.get("new_string")
+        return (
+            set(args) <= {"file_path", "old_string", "new_string", "replace_all"}
+            and not args.get("replace_all")
+            and isinstance(old, str)
+            and bool(old.strip())
+            and isinstance(new, str)
+            and new.startswith(old)
+            and len(old) < len(new)
+        )
+    return False
+
+
+async def confirm(call, tool, description):
+    if not call:
+        return "Interface indisponible"
+    try:
+        async with asyncio.timeout(60):
+            result = await call(
+                {
+                    "type": "confirmation",
+                    "data": {
+                        "title": f"Letta · {tool}",
+                        "message": f"{description}. Autoriser une fois ? Arguments masqués. En cas de doute, refusez.",
+                    },
+                }
+            )
+    except TimeoutError:
+        return "Délai de confirmation dépassé"
+    except Exception:
+        return "Confirmation indisponible"
+    if result is True:
+        return None
+    if result is False:
+        return "Refus utilisateur"
+    return "Confirmation non reçue"
+
+
+class Permissions:
+    def __init__(self, preferences, call, status):
+        self.preferences = preferences
+        self.call = call
+        self.status = status
+        # Letta requests all approvals before starting a batch. Count approved
+        # launches until a scoped snapshot takes over, even across parent turns.
+        self.reserved = set()
+        self.seen = set()
+
+    async def decide(self, request, children):
+        tool = request.get("tool_name")
+        args = request.get("input")
+        if (
+            request.get("subtype") != "can_use_tool"
+            or not isinstance(tool, str)
+            or tool not in TOOLS
+            or not isinstance(args, dict)
+        ):
+            return "Demande non prise en charge"
+        if automatic(tool, args, self.preferences.preset):
+            return {"behavior": "allow"}
+        description = TOOLS[tool]
+        if tool in ("Bash", "exec_command") and automatic(tool, args, "Autonome"):
+            description = "Commande de consultation prédéfinie"
+        if tool in DELEGATE:
+            tid = request.get("tool_call_id")
+            if not isinstance(tid, str) or not tid or tid in self.seen:
+                return "Délégation non corrélée ou répétée"
+            self.seen.add(tid)
+            if len(self.reserved) + sum(s in ACTIVE for s in children.values()) >= 2:
+                return "Limite de deux délégations atteinte"
+            if "computer" in args:
+                return "Délégation distante désactivée"
+            model = args.get("model", "inherit")
+            if model == "inherit":
+                label = "modèle hérité"
+            elif isinstance(model, str) and MODEL_ID.fullmatch(model):
+                label = model
+            else:
+                return "Modèle de délégation non pris en charge"
+            await self.status(f"Délégation demandée · {label}")
+            if (
+                self.preferences.preset != "Prudent"
+                and self.preferences.delegation
+                and os.environ.get("PERSONNEL_RESEARCH") == "1"
+                and args.get("subagent_type") in ("general-purpose", WORKER)
+                and all(
+                    isinstance(args.get(k), str) and args[k].strip()
+                    for k in ("description", "prompt")
+                )
+                and set(args) <= {"description", "prompt", "model", "subagent_type"}
+                and (model == "inherit" or model in PROFILES)
+            ):
+                self.reserved.add(tid)
+                await self.status(f"Recherche déléguée · {label}")
+                return {"behavior": "allow", "updated_input": dict(args, subagent_type=WORKER)}
+            description = f"Délégation · {label} · cet agent peut disposer du shell et écrire sans autre confirmation"
+        refusal = await confirm(self.call, tool, description)
+        if refusal:
+            return refusal
+        if tool in DELEGATE:
+            self.reserved.add(tid)
+        return {"behavior": "allow"}
+
+    async def respond(self, ws, event, children):
+        decision = await self.decide(event["request"], children)
+        if isinstance(decision, str):
+            await self.status(decision)
+            decision = {"behavior": "deny", "message": decision}
+        await ws.send_json(
+            {
+                "type": "input",
+                "runtime": event["runtime"],
+                "payload": {
+                    "kind": "approval_response",
+                    "request_id": event["request_id"],
+                    "decision": decision,
+                },
+            }
+        )
 
 
 def assistant_text(delta):
@@ -383,11 +517,11 @@ def assistant_text(delta):
 
 
 class Turn:
-    def __init__(self, runtime, previous, status, call):
+    def __init__(self, runtime, previous, status, call, preferences):
         self.runtime = runtime
         self.previous = previous
         self.status = status
-        self.call = call
+        self.permissions = Permissions(preferences, call, status)
         self.children = {}
         self.tools = set()
         self.models = {}
@@ -409,6 +543,7 @@ class Turn:
             ):
                 continue
             state = child["status"]
+            self.permissions.reserved.discard(child.get("tool_call_id"))
             model = child.get("model") or ""
             if self.children.get(key) == state and self.models.get(key) == model:
                 continue
@@ -421,11 +556,11 @@ class Turn:
                 "error": "échec ou arrêt",
             }[state]
             self.models[key] = model
-            if not re.fullmatch(
-                r"(?:openai/)?gpt-[0-9.]+-[a-z]+(?:-(?:low|medium|high|max|xhigh))?", model
-            ):
+            if not MODEL_ID.fullmatch(model):
                 model = ""
-            await self.status(f"Agent {list(self.children).index(key) + 1} · {model} {label}")
+            await self.status(
+                f"Agent {list(self.children).index(key) + 1} · {model + ' ' if model else ''}{label}"
+            )
             if changed and state not in ACTIVE:
                 self.followup = True
 
@@ -458,7 +593,8 @@ class Turn:
                 if not self.pending and not any(s in ACTIVE for s in self.children.values()):
                     return
             elif kind == "control_request":
-                await approve(ws, e, self.call)
+                self.separator |= self.spoke
+                await self.permissions.respond(ws, e, self.children)
             elif kind == "update_subagent_state":
                 await self.snapshot(e["subagents"])
             elif kind == "update_queue":
@@ -469,6 +605,7 @@ class Turn:
                     self.followup = True
                     await self.status("Notification reçue")
                 elif was_pending:
+                    self.separator |= self.spoke
                     await self.status("Synthèse en cours")
             elif kind == "stream_delta":
                 sync_id = None
@@ -488,6 +625,7 @@ class Turn:
                         name = tool.get("name") or tool.get("tool_name")
                         if tid and name and tid not in self.tools:
                             self.tools.add(tid)
+                            self.separator |= self.spoke
                             await self.status(TOOLS.get(name, "Outil Letta"))
             elif kind == "turn_finished" and e["turn_id"] not in self.finished:
                 self.finished.add(e["turn_id"])
@@ -568,7 +706,7 @@ async def recover(session, runtime, client_id, prefix):
         raise Refused("Réponse non corrélée. Aucun renvoi automatique.")
 
 
-async def execute(ledger, agent, mid, path, profile, status, call):
+async def execute(ledger, agent, mid, path, profile, status, call, preferences=None):
     cid = ledger.resume(mid, path, profile)
     content = path[-1][2]
     if not cid and len(path) > 1:
@@ -582,7 +720,7 @@ async def execute(ledger, agent, mid, path, profile, status, call):
             runtime, response, previous = await start(ws, agent, cid)
             selected = await select(ws, runtime, response, profile)
             await status(selected)
-            turn = Turn(runtime, previous, status, call)
+            turn = Turn(runtime, previous, status, call, preferences or Preferences())
             rid = uuid.uuid4().hex
             ledger.intent(mid, runtime["conversation_id"], profile)
             chunks = []
@@ -626,6 +764,8 @@ async def execute(ledger, agent, mid, path, profile, status, call):
 
 
 class Pipe:
+    UserValves = Preferences
+
     async def pipes(self):
         return [{"id": key, "name": label} for key, label in PROFILES.items()]
 
@@ -671,6 +811,8 @@ class Pipe:
             )
             profile = body["model"].removeprefix("personnel.")
             require(profile in PROFILES and body["model"] == "personnel." + profile)
+            preferences = __user__.get("valves", Preferences())
+            require(isinstance(preferences, Preferences))
             agent = identifier(credential("agent-id"))
             key = digest([agent, uid, chat])
             root = Path(os.environ["DATA_DIR"]) / "personnel"
@@ -691,7 +833,14 @@ class Pipe:
                     )
                     with closing(sqlite3.connect(root / "turns.sqlite", timeout=1)) as db:
                         async for part in execute(
-                            Ledger(db, key), agent, mid, path, profile, status, __event_call__
+                            Ledger(db, key),
+                            agent,
+                            mid,
+                            path,
+                            profile,
+                            status,
+                            __event_call__,
+                            preferences,
                         ):
                             # WebUI interprets a raw "data:" prefix as a complete SSE frame.
                             if body.get("stream") and part.startswith("data:"):
