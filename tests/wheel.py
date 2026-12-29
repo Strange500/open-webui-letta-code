@@ -118,6 +118,23 @@ async def run(home, payload):
                     return event["data"]["title"] == "Letta · Agent"
 
                 with closing(sqlite3.connect(home / "test.db")) as db:
+                    try:
+                        async for _ in pipe.execute(
+                            pipe.Ledger(db, "failure"),
+                            agent,
+                            "turn",
+                            [("u", "user", "fixture-provider-error")],
+                            "default",
+                            status,
+                            None,
+                        ):
+                            raise AssertionError("Unexpected public text")
+                    except pipe.FinishedError as exc:
+                        assert "Limite d’utilisation" in str(exc) and "PRIVATE" not in str(exc), (
+                            str(exc)
+                        )
+                    else:
+                        raise AssertionError("Expected terminal provider failure")
                     async with asyncio.timeout(120):
                         chunks = []
                         async for part in pipe.execute(
