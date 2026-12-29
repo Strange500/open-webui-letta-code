@@ -2,6 +2,12 @@
 
 A server-side manifold Pipe for a **single-owner** installation with a persistent local agent named Personnel. The same agent and MemFS serve all five choices. Each saved WebUI chat gets a separate Letta conversation. No additional daemon, public listener, cloud API or provider credentials are needed in the Pipe.
 
+## Nix package
+
+Run `nix build` to install the two Python sources into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime and aiohttp. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
+
+Use `inputs.open-webui-letta-code.url = "github:Strange500/open-webui-letta-code";` and `inputs.open-webui-letta-code.inputs.nixpkgs.follows = "nixpkgs";` in a consuming flake. Reference `inputs.open-webui-letta-code.packages.${system}.default` for the package. Update just this input with `nix flake update open-webui-letta-code`. The flake exposes x86_64-linux and aarch64-linux outputs. CI exercises x86_64-linux, including the upstream Linux x86_64 wheel.
+
 ## Compatibility and installation
 
 Tested protocol target [Letta Code 0.34.12](https://github.com/letta-ai/letta-code/tree/v0.34.12/src/websocket) and application target [Open WebUI 0.14.1](https://github.com/open-webui/open-webui/tree/v0.14.1/backend/open_webui). Review the contracts below before upgrading either component.
