@@ -113,6 +113,16 @@ async def run(home, payload):
                         break
                 await asyncio.sleep(0.1)
             if iteration == 2:
+                async with pipe.aiohttp.ClientSession() as session:
+                    async with await pipe.connect(session) as ws:
+                        await ws.send_json(dict(type="chatgpt_usage_read", request_id="quota", target="local"))
+                        async with asyncio.timeout(5):
+                            while True:
+                                reply = await pipe.receive(ws)
+                                if reply.get("request_id") == "quota":
+                                    assert reply["type"] == "chatgpt_usage_read_response"
+                                    assert reply["success"] is False  # disposable home has no credentials
+                                    break
                 states = []
 
                 async def track(label):
@@ -157,10 +167,10 @@ async def run(home, payload):
                             chunks.append(part)
 
                         assert (
-                            len({s.split(" · ")[0] for s in states if s.endswith("terminé")}) == 2
+                            len({s.split(" · ")[0] for s in states if " · terminé" in s}) == 3
                         )
                         assert not confirmations
-                        assert states.count("Recherche déléguée · gpt-6-luna-low") == 2
+                        assert states.count("Recherche déléguée · gpt-6-luna-low") == 3
                         assert chunks[0] == "launched" and chunks[-1].strip() == "summary"
                 continue
             for profile, path in paths.items():
