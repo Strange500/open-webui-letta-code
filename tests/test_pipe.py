@@ -196,6 +196,33 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         disposition="started",
                     )
                 )
+                if self.scenario == "partial_failure":
+                    await text("Début de réponse")
+                    await emit("turn_finished", turn_id="t", stop_reason="max_steps")
+                    continue
+                if self.scenario in ("failure_notice", "retry_notice", "wrong_run"):
+                    await emit(
+                        "stream_delta",
+                        delta=dict(
+                            message_type="loop_error",
+                            run_id="r",
+                            stop_reason="error",
+                            is_terminal=self.scenario != "retry_notice",
+                            api_error={
+                                "error_type": "llm_error",
+                                "detail": "usage_limit_reached PRIVATE",
+                            },
+                        ),
+                    )
+                    if self.scenario != "retry_notice":
+                        await emit(
+                            "turn_finished",
+                            turn_id="t",
+                            run_id="r" if self.scenario == "failure_notice" else "other",
+                            stop_reason="error",
+                            error="PRIVATE",
+                        )
+                        continue
                 if self.scenario == "hold":
                     continue
                 self.otid = user["client_message_id"]
@@ -354,6 +381,46 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("plet", await self.ask())
         await self.ask()
         self.assertEqual(len(self.inputs), 1)
+
+    async def test_terminal_notice(self):
+        self.scenario = "failure_notice"
+        result = "".join(await self.ask())
+        self.assertIn("Limite d’utilisation", result)
+        self.assertIn("openai/gpt-6-astra (agent)", result)
+        self.assertNotIn("PRIVATE", result + str(self.events))
+        self.assertFalse(self.aborted.is_set())
+        self.assertEqual(len(self.inputs), 1)
+
+    async def test_partial_failure(self):
+        self.scenario = "partial_failure"
+        first, warning = await self.ask(profile="gpt-6-astra-low")
+        self.assertEqual(first, "Début de réponse")
+        self.assertIn("max_steps", warning)
+        self.assertIn("openai/gpt-6-astra low (conversation)", warning)
+        self.assertEqual(len(self.inputs), 1)
+
+    async def test_other_run_notice(self):
+        self.scenario = "wrong_run"
+        self.assertIn("Cause non identifiée", "".join(await self.ask()))
+
+    async def test_nonterminal_notice(self):
+        self.scenario = "retry_notice"
+        self.assertEqual(await self.ask(), ["**", "Aa1**"])
+
+    def test_terminal_categories(self):
+        for reason in ("cancelled", "max_tokens_exceeded", "max_steps"):
+            with self.assertRaisesRegex(pipe.FinishedError, reason):
+                pipe.check_finished(dict(stop_reason=reason, error="PRIVATE"), None)
+        for marker, category in (
+            ("token_expired", "authentification"),
+            ("model_not_found", "Modèle"),
+            ("econnreset", "connexion"),
+            ("too many requests", "Débit"),
+            ("context_length_exceeded", "Contexte"),
+        ):
+            with self.assertRaisesRegex(pipe.FinishedError, category) as caught:
+                pipe.check_finished(dict(stop_reason="error", error=marker + " PRIVATE"), None)
+            self.assertNotIn("PRIVATE", str(caught.exception))
 
     async def test_cancel_and_lock(self):
         self.scenario = "hold"

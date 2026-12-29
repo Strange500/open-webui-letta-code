@@ -2,6 +2,13 @@ class DeterministicPongExecutor {
   async execute({body, history}) {
     const input = JSON.stringify(body.messages);
     const say = text => createAssistantMessageStream({content:[{type:"text", text}]});
+    if (input.includes("fixture-provider-error")) {
+      return createStream([
+        {message_type: "error_message", error_type: "llm_error",
+          message: "usage_limit_reached", detail: "usage_limit_reached PRIVATE"},
+        {message_type: "stop_reason", stop_reason: "error"}
+      ]);
+    }
     if (hasApprovalResults(body)) return say("launched");
     if (input.includes("task-notification")) {
       const results = JSON.stringify(history) + input;

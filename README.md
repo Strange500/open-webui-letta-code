@@ -30,6 +30,10 @@ The hook uses models/functions.py insert_new_function and update_function_by_id.
 * Before submission connection loss is retried. After submission an intent prevents duplicate sends. For a simple completed reply the Pipe checks idle state, conversation_messages_list, user otid and the exact streamed prefix before appending missing text. Ambiguous, active or delegated interruptions fail closed. No durable live-stream replay after a service crash.
 * Edits, regenerations, legacy chats and switching from an override back to inherited settings start a new scoped conversation with quoted text ancestry once. More than 200,000 history characters, missing messages and files are rejected. A missing mapped conversation produces a visible error. Start a new branch or chat. Deleting a WebUI chat does not delete Letta records. Protect backups of both stores.
 
+## Interrupted turns
+
+An accepted WebSocket input can still fail during inference. The Pipe reports known stop reasons and maps terminal error details to fixed, best-effort categories. It discards raw diagnostics. A generic failure does not establish a model entitlement problem. Compare a short prompt in a new chat with the same agent in a fresh CLI conversation. An offline credentials check cannot establish OAuth validity or available quota. Do not share raw provider logs or credentials.
+
 ## Verification
 
 Run the loopback tests with `PYTHONPATH=. python -B tests/test_pipe.py -v`. The workflow also verifies the official Linux wheel digest and runs `PYTHONPATH=. python -B tests/wheel.py letta_code/_payload`. Ten deterministic turns exercise the five profiles across a server restart. A separate disposable copy substitutes the deterministic executor with tests/delegate.js to exercise the real Agent tool, workers, queue and notification path. No inference provider is contacted. The tests do not boot the WebUI frontend or establish live OAuth or Internet search availability.

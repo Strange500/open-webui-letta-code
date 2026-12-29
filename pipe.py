@@ -47,6 +47,102 @@ class Refused(Exception):
     """Only locally defined public messages may be raised here."""
 
 
+class FinishedError(Refused):
+    """The runtime already stopped. Aborting now could stop queued work."""
+
+
+STOP_MESSAGES = {
+    "cancelled": "Tour annulé par Letta (cancelled).",
+    "max_steps": "Limite d’étapes atteinte (max_steps).",
+    "max_tokens_exceeded": "Limite de sortie atteinte (max_tokens_exceeded).",
+}
+
+
+def error_hint(notice):
+    # Provider error detail can contain credentials and request bodies. Only
+    # retain a fixed category, even for an unknown provider or error type.
+    api = notice.get("api_error") or {}
+    text = " ".join(
+        str(value or "")[:4096]
+        for value in (
+            api.get("detail"),
+            api.get("message"),
+            notice.get("message"),
+            notice.get("error"),
+        )
+    ).lower()
+    for markers, label in (
+        (
+            ("usage_limit_reached", "usage limit", "exceeded-quota", "insufficient_quota"),
+            "Limite d’utilisation signalée par le fournisseur.",
+        ),
+        (
+            ("rate_limit_exceeded", "rate limit", "too many requests", "too_many_requests"),
+            "Débit limité par le fournisseur.",
+        ),
+        (
+            (
+                "invalid_grant",
+                "refresh_token_reused",
+                "token expired",
+                "token has expired",
+                "invalid_token",
+                "no api key found",
+                "not authenticated",
+                "token_expired",
+                "invalid token",
+                "unauthorized",
+                "authentication failed",
+                "invalid_api_key",
+            ),
+            "Échec d’authentification du fournisseur. Vérifiez la CLI Personnel.",
+        ),
+        (
+            (
+                "unknown model",
+                "model_not_found",
+                "model is not supported",
+                "does not have access to model",
+            ),
+            "Modèle inconnu ou indisponible pour ce compte.",
+        ),
+        (("context_length_exceeded", "context window", "context length"), "Contexte trop long."),
+        (
+            (
+                "econnrefused",
+                "econnreset",
+                "enotfound",
+                "etimedout",
+                "fetch failed",
+                "connection to letta service failed",
+            ),
+            "Échec de connexion en amont de Letta.",
+        ),
+        (("eacces", "permission denied", "read-only file system"), "Accès local refusé."),
+    ):
+        if any(marker in text for marker in markers):
+            return label
+    return {
+        "llm_error": "Erreur du fournisseur (llm_error).",
+        "local_backend_error": "Erreur du backend local (local_backend_error).",
+    }.get(api.get("error_type"))
+
+
+def check_finished(event, notice):
+    reason = event.get("stop_reason")
+    if reason == "end_turn" and not event.get("error"):
+        return
+    if reason in STOP_MESSAGES:
+        raise FinishedError(STOP_MESSAGES[reason])
+    hint = error_hint(event)
+    if notice and notice[0] == event.get("run_id") and notice[1] == reason:
+        hint = hint or notice[2]
+    code = reason if reason in ("error", "llm_api_error", "end_turn") else "autre"
+    raise FinishedError(
+        f"Letta ({code}) · " + (hint or "Cause non identifiée. Testez Personnel en CLI.")
+    )
+
+
 def require(condition, message="État Letta inattendu. Aucun renvoi automatique."):
     if not condition:
         raise Refused(message)
@@ -337,6 +433,7 @@ class Turn:
         accepted = False
         seen = set()
         sync_id = None
+        terminal_notice = None
         while True:
             e = await receive(ws)
             if e.get("runtime") != self.runtime or e.get("subagent_id"):
@@ -377,7 +474,9 @@ class Turn:
                 sync_id = None
                 d = e["delta"]
                 msg = d.get("message_type")
-                if msg == "assistant_message":
+                if msg == "loop_error" and d.get("is_terminal") is True:
+                    terminal_notice = (d.get("run_id"), d.get("stop_reason"), error_hint(d))
+                elif msg == "assistant_message":
                     text = assistant_text(d)
                     if text:
                         yield ("\n\n" if self.separator else "") + text
@@ -392,10 +491,8 @@ class Turn:
                             await self.status(TOOLS.get(name, "Outil Letta"))
             elif kind == "turn_finished" and e["turn_id"] not in self.finished:
                 self.finished.add(e["turn_id"])
-                require(
-                    not e.get("error") and e["stop_reason"] == "end_turn",
-                    "Tour interrompu. Vérifiez les accès au modèle dans Letta.",
-                )
+                check_finished(e, terminal_notice)
+                terminal_notice = None
                 require(len(self.finished) <= 32)
                 if self.pending or any(s in ACTIVE for s in self.children.values()):
                     if len(self.finished) > 1 and self.spoke and not self.pending:
@@ -483,7 +580,8 @@ async def execute(ledger, agent, mid, path, profile, status, call):
         ws = await connect(session)
         async with ws:
             runtime, response, previous = await start(ws, agent, cid)
-            await status(await select(ws, runtime, response, profile))
+            selected = await select(ws, runtime, response, profile)
+            await status(selected)
             turn = Turn(runtime, previous, status, call)
             rid = uuid.uuid4().hex
             ledger.intent(mid, runtime["conversation_id"], profile)
@@ -517,6 +615,10 @@ async def execute(ledger, agent, mid, path, profile, status, call):
                 if tail:
                     chunks.append(tail)
                     yield tail
+            except FinishedError as error:
+                # The initial status disappears when WebUI marks the turn done.
+                scope = "agent" if profile == "default" else "conversation"
+                raise FinishedError(f"{error} · {selected} ({scope})") from None
             except BaseException:
                 await abort(ws, runtime)
                 raise
