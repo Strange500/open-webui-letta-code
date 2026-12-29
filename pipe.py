@@ -580,7 +580,8 @@ async def execute(ledger, agent, mid, path, profile, status, call):
         ws = await connect(session)
         async with ws:
             runtime, response, previous = await start(ws, agent, cid)
-            await status(await select(ws, runtime, response, profile))
+            selected = await select(ws, runtime, response, profile)
+            await status(selected)
             turn = Turn(runtime, previous, status, call)
             rid = uuid.uuid4().hex
             ledger.intent(mid, runtime["conversation_id"], profile)
@@ -614,8 +615,10 @@ async def execute(ledger, agent, mid, path, profile, status, call):
                 if tail:
                     chunks.append(tail)
                     yield tail
-            except FinishedError:
-                raise
+            except FinishedError as error:
+                # The initial status disappears when WebUI marks the turn done.
+                scope = "agent" if profile == "default" else "conversation"
+                raise FinishedError(f"{error} · {selected} ({scope})") from None
             except BaseException:
                 await abort(ws, runtime)
                 raise

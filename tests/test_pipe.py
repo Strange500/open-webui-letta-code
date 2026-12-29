@@ -196,6 +196,10 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         disposition="started",
                     )
                 )
+                if self.scenario == "partial_failure":
+                    await text("Début de réponse")
+                    await emit("turn_finished", turn_id="t", stop_reason="max_steps")
+                    continue
                 if self.scenario in ("failure_notice", "retry_notice", "wrong_run"):
                     await emit(
                         "stream_delta",
@@ -382,8 +386,17 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.scenario = "failure_notice"
         result = "".join(await self.ask())
         self.assertIn("Limite d’utilisation", result)
+        self.assertIn("openai/gpt-6-astra (agent)", result)
         self.assertNotIn("PRIVATE", result + str(self.events))
         self.assertFalse(self.aborted.is_set())
+        self.assertEqual(len(self.inputs), 1)
+
+    async def test_partial_failure(self):
+        self.scenario = "partial_failure"
+        first, warning = await self.ask(profile="gpt-6-astra-low")
+        self.assertEqual(first, "Début de réponse")
+        self.assertIn("max_steps", warning)
+        self.assertIn("openai/gpt-6-astra low (conversation)", warning)
         self.assertEqual(len(self.inputs), 1)
 
     async def test_other_run_notice(self):
