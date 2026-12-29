@@ -148,6 +148,11 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         ],
                     )
                 )
+            elif kind == "chatgpt_usage_read":
+                self.assertEqual(m["target"], "local")
+                reply["success"] = self.scenario == "usage"
+                await ws.send_json(dict(reply, error="PRIVATE", usage=dict(
+                    primary=dict(usedPercent=32, windowDurationMins=300), summary="PRIVATE")))
             elif kind == "list_models":
                 await ws.send_json(
                     dict(
@@ -306,7 +311,15 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 else:
                     await text("**")
                     await text(user["content"] + "**")
-                await emit("turn_finished", turn_id="final", stop_reason="end_turn")
+                if self.scenario in ("usage", "delta_only"):
+                    for n in (10, 30):
+                        await emit("stream_delta", delta=dict(message_type="usage_statistics",
+                                   total_tokens=n, context_tokens=n, cached_input_tokens=2))
+                if self.scenario == "delta_only":
+                    await emit("turn_finished", turn_id="final", stop_reason="end_turn")
+                    continue
+                await emit("turn_finished", turn_id="final", stop_reason="end_turn",
+                           usage=dict(total_tokens=40, context_tokens=65, other="PRIVATE"))
             else:
                 self.fail(kind)
         return ws
@@ -320,18 +333,20 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         call=None,
         uid="owner",
         valves=None,
+        streaming=False,
+        text=None,
     ):
         data = self.chats.setdefault(chat, {})
         model = "personnel." + profile
         user = "u" + mid
-        data[user] = dict(role="user", content=chat + mid, parentId=parent)
+        data[user] = dict(role="user", content=text or chat + mid, parentId=parent)
         data[mid] = dict(role="assistant", parentId=user, model=model)
 
         async def event(e):
             self.events.append(e["data"]["description"])
 
         return pipe.Pipe().pipe(
-            dict(model=model),
+            dict(model=model, stream=streaming),
             dict(id=uid, role="admin", valves=valves or pipe.Preferences()),
             dict(chat_id=chat, user_id=uid, message_id=mid, user_message_id=user, session_id="s"),
             event,
@@ -343,6 +358,79 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             out = [s async for s in self.stream(chat, mid, **kw)]
         self.chats[chat][mid]["content"] = "".join(out)
         return out
+
+    async def test_parallel_is_optional(self):
+        self.enterContext(patch.dict(os.environ, PERSONNEL_RESEARCH="1"))
+        policy = pipe.Permissions(pipe.Preferences(), None, AsyncMock())
+        for i in range(6):
+            args = dict(description="d", prompt="p", subagent_type="general-purpose")
+            request = dict(subtype="can_use_tool", tool_name="Agent", tool_call_id=str(i), input=args)
+            reply = await policy.decide(request, {})
+            self.assertEqual(reply["updated_input"]["subagent_type"], pipe.WORKER)
+        self.assertIn("répétée", await policy.decide(request, {}))
+        with self.assertRaises(ValueError):
+            pipe.Preferences(parallel=-1)
+
+    async def test_usage_frame_and_quota(self):
+        self.scenario = "usage"
+        prefs = pipe.Preferences(quota=True)
+        parts = [p async for p in self.stream(valves=prefs, streaming=True)]
+        self.assertEqual(parts[:-1], ["**", "Aa1**"])
+        self.assertEqual(parts[-1], {"choices": [], "usage": {"total_tokens": 40, "context_tokens": 65, "cached_input_tokens": 4}})
+        self.assertIn("5 h · 32 % utilisés", str(self.events))
+        self.assertNotIn("PRIVATE", str(parts) + str(self.events))
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIn("contexte", self.events[-1])
+
+    async def test_local_usage_deltas_without_terminal_counters(self):
+        self.scenario = "delta_only"
+        parts = [p async for p in self.stream(streaming=True)]
+        self.assertEqual(parts[-1]["usage"], dict(total_tokens=40, context_tokens=30, cached_input_tokens=4))
+
+    async def test_quota_failure_and_disabled_stats(self):
+        prefs = pipe.Preferences(quota=True, statistics=False)
+        parts = [p async for p in self.stream(valves=prefs, streaming=True)]
+        self.assertEqual(parts, ["**", "Aa1**"])
+        self.assertIn("Quota ChatGPT indisponible", str(self.events))
+        self.assertNotIn("PRIVATE", str(self.events))
+
+    def test_usage_totals(self):
+        usage = {}
+        pipe.add_usage(usage, dict(total_tokens=5, context_tokens=80, cached_input_tokens=2))
+        pipe.add_usage(usage, dict(total_tokens=8, context_tokens=30, reasoning_tokens=4,
+                                  step_count=True, prompt_tokens=-1, summary="PRIVATE"))
+        self.assertEqual(usage, dict(total_tokens=13, context_tokens=30, cached_input_tokens=2, reasoning_tokens=4))
+
+    async def test_web_explicit_query_and_confirmation(self):
+        row = SimpleNamespace(title="Example", link="https://example.org", snippet="x"*800)
+        search = self.enterContext(patch("pipe.search_public", wraps=pipe.search_public))
+        from unittest.mock import Mock
+        ddg = Mock(return_value=[row, SimpleNamespace(title="bad", link="file:///PRIVATE")])
+        self.enterContext(patch.dict(sys.modules, {
+            "open_webui.retrieval.web.duckduckgo": SimpleNamespace(search_duckduckgo=ddg)
+        }))
+        prefs = pipe.Preferences(web=True)
+        approve = AsyncMock(return_value=True)
+        await self.ask("A", text="!web documentation Nix\nPRIVATE", valves=prefs, call=approve)
+        search.assert_called_once_with("documentation Nix")
+        ddg.assert_called_once_with("documentation Nix", count=5, backend="duckduckgo")
+        self.assertIn("https://example.org", self.inputs[0][1])
+        self.assertNotIn("file:", self.inputs[0][1])
+        self.assertNotIn("x"*501, self.inputs[0][1])
+        self.assertNotIn("PRIVATE", str(self.events) + str(approve.call_args))
+        await self.ask("B", text="!web test", valves=prefs, call=AsyncMock(return_value=False))
+        await self.ask("C", text="!web test", call=approve)
+        await self.ask("D", text="!web " + "x"*241, valves=prefs, call=approve)
+        self.assertEqual(len(self.inputs), 1)
+        search.assert_called_once()
+
+    async def test_search_failure_is_private(self):
+        with patch("pipe.search_public", side_effect=ValueError("PRIVATE")):
+            out = await self.ask(text="!web test", valves=pipe.Preferences(web=True),
+                                 call=AsyncMock(return_value=True))
+        self.assertIn("indisponible", str(out))
+        self.assertNotIn("PRIVATE", str(out) + str(self.events))
+        self.assertEqual(self.inputs, [])
 
     async def test_stream_and_reopen(self):
         self.assertEqual(await self.ask(), ["**", "Aa1**"])
@@ -513,7 +601,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         call = AsyncMock(return_value=False)
         status = AsyncMock()
         turn = pipe.Turn(
-            dict(agent_id="a", conversation_id="c"), set(), status, call, pipe.Preferences()
+            dict(agent_id="a", conversation_id="c"), set(), status, call, pipe.Preferences(parallel=2)
         )
         policy = turn.permissions
         args = dict(

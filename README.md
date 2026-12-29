@@ -41,7 +41,20 @@ Install personnel-research.md read-only as $HOME/.letta/agents/personnel-researc
 
 Letta 0.34.12 starts children unrestricted. Automatic approvals use the native updated_input field to select the dedicated type for fresh general-purpose or personnel-research calls, preserving the prompt and requested model. Only inheritance and the four explicit Pipe profile IDs qualify. The child tool list allows web_search and fetch_webpage. Letta adds SendAgentMessage. No shell, file tools or nested Agent are requested. This is a tool filter, not an OS sandbox. Web tool availability depends on the local backend. Manually approving a broader worker can grant shell and write access without subsequent confirmation.
 
-The Pipe reserves up to two concurrent launches per chat turn, including batches awaiting their first snapshot. A matching tool_call_id moves a reservation to native state tracking. Missing snapshots conservatively retain the slot until the turn ends. Other chats and the CLI are independent. Switch off automatic delegation or select Prudent to require confirmation again.
+Set **Agents simultanés par chat** to 0 (default) to leave concurrency to Personnel and Letta. Each additional worker can consume quota and local resources. Positive values set a per-chat ceiling that includes approved launches awaiting their first snapshot. A matching tool_call_id moves a reservation to native state tracking. Missing snapshots conservatively retain the slot until the turn ends. Other chats and the CLI are independent. Switch off automatic delegation or select Prudent to require confirmation again.
+
+## Usage and optional searches
+
+- The final status shows parent tokens and the last reported context size when available. Streaming responses include a native WebUI usage frame. Parent counters accumulate once per distinct finished turn, including synthesis. Worker duration and tokens appear separately in status history. Cache and reasoning counters are breakdowns. Token counts cannot predict subscription consumption.
+- Enable **Afficher le quota ChatGPT** to read the local OAuth provider's primary and secondary usage windows after successful responses. Expand status history to see percentages and UTC resets. Letta handles authentication and caching. The optional lookup times out after three seconds. The provider may omit these values.
+- Enable **Recherche DuckDuckGo avec !web** and start a saved message with the following example. The Pipe asks on every search, in every preset. Only the first line after the marker (up to 240 printable characters) goes to DuckDuckGo via WebUI's DDGS integration. Keep it public. The full request and up to five untrusted snippets with URLs go to Letta and its configured model. This does not open result pages or grant network tools to children. Review sources and decline unexpected tool requests. Regenerating a search requires fresh confirmation.
+
+```text
+!web NixOS release notes
+Compare the first three sources and cite their links.
+```
+
+Search requires the full WebUI installation with ddgs. Failures and refusals stop before starting a Letta turn. Web search and quota lookup default to off. The local 0.34.12 worker test observes only SendAgentMessage even though its CLI tool list includes two web tools.
 
 ## How a turn works
 
@@ -60,4 +73,4 @@ An accepted WebSocket input can still fail during inference. The Pipe reports kn
 
 ## Verification
 
-Run the loopback tests with `PYTHONPATH=. python -B tests/test_pipe.py -v`. The workflow also verifies the official Linux wheel digest and runs `PYTHONPATH=. python -B tests/wheel.py letta_code/_payload`. Ten deterministic turns exercise the five profiles across a server restart. A separate disposable copy substitutes the deterministic executor with tests/delegate.js to exercise the real Agent tool, workers, queue and notification path. The test rejects any confirmation and checks both child processes for the restricted tool list and requested Luna ID. No inference provider is contacted. The tests do not boot the WebUI frontend or establish live OAuth or Internet search availability.
+Run the loopback tests with `PYTHONPATH=. python -B tests/test_pipe.py -v`. The workflow also verifies the official Linux wheel digest and runs `PYTHONPATH=. python -B tests/wheel.py letta_code/_payload`. Ten deterministic turns exercise the five profiles across a server restart. A separate disposable copy substitutes the deterministic executor with tests/delegate.js to exercise the real Agent tool, workers, queue and notification path. The test rejects any confirmation and checks three child processes for the restricted tool list and requested Luna ID, verifies that only SendAgentMessage reaches each local worker executor and requires all three reports for synthesis. No inference provider is contacted. The tests do not boot the WebUI frontend or establish live OAuth or Internet search availability.
