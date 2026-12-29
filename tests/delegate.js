@@ -1,0 +1,32 @@
+class DeterministicPongExecutor {
+  async execute({body, history}) {
+    const input = JSON.stringify(body.messages);
+    const say = text => createAssistantMessageStream({content:[{type:"text", text}]});
+    if (hasApprovalResults(body)) return say("launched");
+    if (input.includes("task-notification")) {
+      const results = JSON.stringify(history) + input;
+      return say(results.includes("worker-result-a") && results.includes("worker-result-b")
+        ? "summary" : "waiting");
+    }
+    if (input.includes("fixture-delegate")) {
+      return createStream([
+        ...["a", "b"].map(id => ({
+          message_type: "approval_request_message",
+          tool_call: {
+            tool_call_id: "call-" + id,
+            name: "Agent",
+            arguments: JSON.stringify({
+              description: "Test child " + id,
+              prompt: "fixture-worker-" + id,
+              model: "gpt-6-luna-low",
+              subagent_type: "general-purpose",
+            })
+          }
+        })),
+        {message_type:"stop_reason",stop_reason:"requires_approval"}
+      ]);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    return say(input.includes("fixture-worker-a") ? "worker-result-a" : "worker-result-b");
+  }
+}
