@@ -2,6 +2,14 @@ class DeterministicPongExecutor {
   async execute({body, history}) {
     const input = JSON.stringify(body.messages);
     const say = text => createAssistantMessageStream({content:[{type:"text", text}]});
+    if (input.includes("fixture-counters")) {
+      return createStream([
+        {message_type:"assistant_message",content:[{type:"text",text:"counted"}]},
+        {message_type:"usage_statistics",prompt_tokens:120,completion_tokens:10,
+          total_tokens:130,context_tokens:115,cached_input_tokens:20,reasoning_tokens:2},
+        {message_type:"stop_reason",stop_reason:"end_turn"}
+      ]);
+    }
     if (input.includes("fixture-provider-error")) {
       return createStream([
         {message_type: "error_message", error_type: "llm_error",

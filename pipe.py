@@ -681,6 +681,9 @@ class Turn:
 
     async def stream(self, ws, rid):
         accepted = False
+        # The local listener normally omits turn_finished.usage unless the
+        # controller sets execution_settings. Preserve Letta's runtime defaults.
+        streamed_usage = {}
         seen = set()
         sync_id = None
         terminal_notice = None
@@ -726,7 +729,9 @@ class Turn:
                 sync_id = None
                 d = e["delta"]
                 msg = d.get("message_type")
-                if msg == "loop_error" and d.get("is_terminal") is True:
+                if msg == "usage_statistics":
+                    add_usage(streamed_usage, d)
+                elif msg == "loop_error" and d.get("is_terminal") is True:
                     terminal_notice = (d.get("run_id"), d.get("stop_reason"), error_hint(d))
                 elif msg == "assistant_message":
                     text = assistant_text(d)
@@ -745,7 +750,11 @@ class Turn:
             elif kind == "turn_finished" and e["turn_id"] not in self.finished:
                 self.finished.add(e["turn_id"])
                 check_finished(e, terminal_notice)
-                add_usage(self.usage, e.get("usage"))
+                # Prefer terminal counters per field when both paths report them.
+                terminal_usage = {}
+                add_usage(terminal_usage, e.get("usage"))
+                add_usage(self.usage, streamed_usage | terminal_usage)
+                streamed_usage.clear()
                 terminal_notice = None
                 require(len(self.finished) <= 32)
                 if self.pending or any(s in ACTIVE for s in self.children.values()):

@@ -311,6 +311,13 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 else:
                     await text("**")
                     await text(user["content"] + "**")
+                if self.scenario in ("usage", "delta_only"):
+                    for n in (10, 30):
+                        await emit("stream_delta", delta=dict(message_type="usage_statistics",
+                                   total_tokens=n, context_tokens=n, cached_input_tokens=2))
+                if self.scenario == "delta_only":
+                    await emit("turn_finished", turn_id="final", stop_reason="end_turn")
+                    continue
                 await emit("turn_finished", turn_id="final", stop_reason="end_turn",
                            usage=dict(total_tokens=40, context_tokens=65, other="PRIVATE"))
             else:
@@ -369,11 +376,16 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         prefs = pipe.Preferences(quota=True)
         parts = [p async for p in self.stream(valves=prefs, streaming=True)]
         self.assertEqual(parts[:-1], ["**", "Aa1**"])
-        self.assertEqual(parts[-1], {"choices": [], "usage": {"total_tokens": 40, "context_tokens": 65}})
+        self.assertEqual(parts[-1], {"choices": [], "usage": {"total_tokens": 40, "context_tokens": 65, "cached_input_tokens": 4}})
         self.assertIn("5 h · 32 % utilisés", str(self.events))
         self.assertNotIn("PRIVATE", str(parts) + str(self.events))
         self.assertEqual(len(self.inputs), 1)
         self.assertIn("contexte", self.events[-1])
+
+    async def test_local_usage_deltas_without_terminal_counters(self):
+        self.scenario = "delta_only"
+        parts = [p async for p in self.stream(streaming=True)]
+        self.assertEqual(parts[-1]["usage"], dict(total_tokens=40, context_tokens=30, cached_input_tokens=4))
 
     async def test_quota_failure_and_disabled_stats(self):
         prefs = pipe.Preferences(quota=True, statistics=False)

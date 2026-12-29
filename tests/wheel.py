@@ -136,6 +136,14 @@ async def run(home, payload):
                     return False
 
                 with closing(sqlite3.connect(home / "test.db")) as db:
+                    counts = {}
+                    output = [part async for part in pipe.execute(
+                        pipe.Ledger(db, "counts"), agent, "turn",
+                        [("u", "user", "fixture-counters")], "default", status, None, usage=counts
+                    )]
+                    assert "".join(output) == "counted"
+                    assert counts["total_tokens"] == 130 and counts["context_tokens"] == 115
+                    assert counts["cached_input_tokens"] == 20 and counts["reasoning_tokens"] == 2
                     try:
                         async for _ in pipe.execute(
                             pipe.Ledger(db, "failure"),
