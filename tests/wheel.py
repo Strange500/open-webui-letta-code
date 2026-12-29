@@ -66,6 +66,11 @@ async def run(home, payload):
             )
         )
     )
+    agents = home / ".letta/agents"
+    agents.mkdir(exist_ok=True)
+    worker = "personnel-research.md"
+    shutil.copy(Path(__file__).resolve().parents[1] / worker, agents / worker)
+    os.environ["PERSONNEL_RESEARCH"] = "1"
     paths = {k: [] for k in pipe.PROFILES}
     for iteration in range(3):
         if iteration == 2:
@@ -114,8 +119,11 @@ async def run(home, payload):
                     states.append(label)
                     await status(label)
 
-                async def allow(event):
-                    return event["data"]["title"] == "Letta · Agent"
+                confirmations = []
+
+                async def reject(event):
+                    confirmations.append(event["data"]["title"])
+                    return False
 
                 with closing(sqlite3.connect(home / "test.db")) as db:
                     try:
@@ -144,13 +152,15 @@ async def run(home, payload):
                             [("u", "user", "fixture-delegate")],
                             "default",
                             track,
-                            allow,
+                            reject,
                         ):
                             chunks.append(part)
 
                         assert (
                             len({s.split(" · ")[0] for s in states if s.endswith("terminé")}) == 2
                         )
+                        assert not confirmations
+                        assert states.count("Recherche déléguée · gpt-6-luna-low") == 2
                         assert chunks[0] == "launched" and chunks[-1].strip() == "summary"
                 continue
             for profile, path in paths.items():

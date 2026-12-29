@@ -33,6 +33,14 @@ class DeterministicPongExecutor {
         {message_type:"stop_reason",stop_reason:"requires_approval"}
       ]);
     }
+    // Check the actual child command line, not just the parent approval.
+    const tools = process.argv[process.argv.indexOf("--tools") + 1].split(",");
+    if (!process.argv.includes("personnel-research") ||
+        !process.argv.includes("gpt-6-luna-low") ||
+        !tools.includes("web_search") ||
+        tools.some(t => !["web_search", "fetch_webpage", "SendAgentMessage"].includes(t))) {
+      return say("unexpected worker configuration");
+    }
     await new Promise(resolve => setTimeout(resolve, 1500));
     return say(input.includes("fixture-worker-a") ? "worker-result-a" : "worker-result-b");
   }

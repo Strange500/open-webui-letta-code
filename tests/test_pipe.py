@@ -33,7 +33,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.aborted = asyncio.Event()
         self.sent = asyncio.Event()
         self.scenario = "normal"
-        self.mode = "standard"
+        self.mode = "strict"
         self.decisions = []
         self.errors = []
 
@@ -84,6 +84,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             await ws.close()
             return ws
         seq = 0
+        children = []
 
         async def emit(kind, **kwargs):
             nonlocal seq
@@ -109,7 +110,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     dict(reply, backend="local", protocol_version=1, letta_code_version="0.34.12")
                 )
             elif kind == "runtime_start":
-                self.assertEqual(m["mode"], "standard")
+                self.assertEqual(m["mode"], "strict")
                 self.assertTrue(m["wait_for_replay"])
                 self.assertEqual(m["agent_id"], "agent-local-owner")
                 if "create_conversation" in m:
@@ -230,6 +231,18 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     await text("com")
                     await ws.close()
                     return ws
+                if self.scenario == "command":
+                    await text("Avant")
+                    await emit(
+                        "control_request",
+                        request_id="perm-command",
+                        request=dict(
+                            subtype="can_use_tool",
+                            tool_name="exec_command",
+                            input=dict(cmd="pwd", description="PRIVATE"),
+                        ),
+                    )
+                    continue
                 if self.scenario == "approval":
                     await emit(
                         "control_request",
@@ -298,7 +311,16 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 self.fail(kind)
         return ws
 
-    def stream(self, chat="A", mid="a1", parent=None, profile="default", call=None, uid="owner"):
+    def stream(
+        self,
+        chat="A",
+        mid="a1",
+        parent=None,
+        profile="default",
+        call=None,
+        uid="owner",
+        valves=None,
+    ):
         data = self.chats.setdefault(chat, {})
         model = "personnel." + profile
         user = "u" + mid
@@ -310,7 +332,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
 
         return pipe.Pipe().pipe(
             dict(model=model),
-            dict(id=uid, role="admin"),
+            dict(id=uid, role="admin", valves=valves or pipe.Preferences()),
             dict(chat_id=chat, user_id=uid, message_id=mid, user_message_id=user, session_id="s"),
             event,
             call,
@@ -445,6 +467,137 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("PRIVATE", str(call.call_args))
         await self.ask("B", call=AsyncMock(return_value={"error": "disconnected"}))
         self.assertEqual(self.decisions, ["allow", "deny"])
+
+    async def test_presets_from_webui(self):
+        props = pipe.Pipe.UserValves.model_json_schema()["properties"]
+        self.assertEqual(props["preset"]["enum"], ["Prudent", "Standard", "Autonome"])
+        self.assertEqual(props["preset"]["default"], "Standard")
+        self.scenario = "command"
+        call = AsyncMock(return_value=False)
+        for preset in ("Standard", "Prudent", "Autonome"):
+            result = await self.ask(preset, call=call, valves=pipe.Preferences(preset=preset))
+            self.assertEqual(result, ["Avant", "\n\nok"])
+        self.assertEqual(self.decisions, ["deny", "deny", "allow"])
+        self.assertEqual(call.await_count, 2)
+        self.assertIn("Refus utilisateur", " ".join(self.events))
+        self.assertNotIn("PRIVATE", str(call.call_args_list))
+
+    async def test_fixed_actions(self):
+        for tool, field in (("Bash", "command"), ("exec_command", "cmd")):
+            self.assertTrue(pipe.automatic(tool, {field: "letta model list"}, "Standard"))
+            self.assertFalse(pipe.automatic(tool, {field: "letta model list"}, "Prudent"))
+            for extra in (" && pwd", "\nls", " > file", " | cat"):
+                self.assertFalse(
+                    pipe.automatic(tool, {field: "letta model list" + extra}, "Autonome")
+                )
+            self.assertFalse(pipe.automatic(tool, {field: "pwd", "shell": "PRIVATE"}, "Autonome"))
+        for preset in ("Prudent", "Standard", "Autonome"):
+            self.assertTrue(pipe.automatic("Memory", {"path": "preferences.md"}, preset))
+            self.assertEqual(pipe.automatic("web_search", {}, preset), preset != "Prudent")
+            for path in (
+                "/data/.letta/providers/auth.json",
+                "/data/workspace/../private.md",
+                "/run/letta-token",
+            ):
+                self.assertFalse(pipe.automatic("Read", dict(file_path=path), preset))
+            note = dict(file_path="/data/workspace/note.md")
+            self.assertEqual(pipe.automatic("Read", note, preset), preset != "Prudent")
+            self.assertFalse(pipe.automatic("Write", note, preset))
+            edit = dict(note, old_string="old", new_string="old plus")
+            self.assertEqual(pipe.automatic("Edit", edit, preset), preset == "Autonome")
+            for change in (dict(new_string=""), dict(replace_all=True), dict(old_string="")):
+                self.assertFalse(pipe.automatic("Edit", edit | change, preset))
+
+    async def test_scoped_delegation(self):
+        self.enterContext(patch.dict(os.environ, PERSONNEL_RESEARCH="1"))
+        call = AsyncMock(return_value=False)
+        status = AsyncMock()
+        turn = pipe.Turn(
+            dict(agent_id="a", conversation_id="c"), set(), status, call, pipe.Preferences()
+        )
+        policy = turn.permissions
+        args = dict(
+            model="gpt-6-luna-low",
+            description="PRIVATE",
+            prompt="PRIVATE",
+            subagent_type="general-purpose",
+        )
+
+        async def decide(tid, **changes):
+            return await policy.decide(
+                dict(
+                    subtype="can_use_tool",
+                    tool_name="Agent",
+                    tool_call_id=tid,
+                    input=args | changes,
+                ),
+                turn.children,
+            )
+
+        for tid in ("a", "b"):
+            reply = await decide(tid)
+            self.assertEqual(
+                reply, dict(behavior="allow", updated_input=args | dict(subagent_type=pipe.WORKER))
+            )
+        self.assertIn("répétée", await decide("a"))
+        self.assertIn("Limite", await decide("c"))
+        child = dict(
+            parent_agent_id="a",
+            parent_conversation_id="c",
+            is_background=True,
+            tool_call_id="a",
+            subagent_id="one",
+        )
+        await turn.snapshot([dict(child, status="running")])
+        self.assertIn("Limite", await decide("d"))
+        await turn.snapshot([dict(child, status="completed", parent_conversation_id="other")])
+        self.assertIn("Limite", await decide("e"))
+        await turn.snapshot([dict(child, status="completed")])
+        self.assertIn("distante", await decide("f", computer="cloud"))
+        self.assertIn("Modèle", await decide("g", model="PRIVATE"))
+        self.assertEqual((await decide("h", model="inherit"))["behavior"], "allow")
+        call.assert_not_awaited()
+        self.assertIn("gpt-6-luna-low", str(status.call_args_list))
+        self.assertNotIn("PRIVATE", str(status.call_args_list))
+
+    async def test_delegation_exceptions(self):
+        for prefs, enabled, extra in [
+            (pipe.Preferences(preset="Prudent"), "1", {}),
+            (pipe.Preferences(delegation=False), "1", {}),
+            (pipe.Preferences(), "0", {}),
+            (pipe.Preferences(), "1", {"agent_id": "PRIVATE"}),
+            (pipe.Preferences(), "1", {"subagent_type": "codex"}),
+        ]:
+            with patch.dict(os.environ, PERSONNEL_RESEARCH=enabled):
+                call = AsyncMock(return_value=False)
+                policy = pipe.Permissions(prefs, call, AsyncMock())
+                req = dict(
+                    tool_name="Task",
+                    subtype="can_use_tool",
+                    tool_call_id="t",
+                    input=dict(
+                        subagent_type="general-purpose", prompt="PRIVATE", description="PRIVATE"
+                    )
+                    | extra,
+                )
+                self.assertEqual(await policy.decide(req, {}), "Refus utilisateur")
+                call.assert_awaited_once()
+                self.assertNotIn("PRIVATE", str(call.call_args))
+
+    async def test_approval_errors(self):
+        for call, reason in [
+            (None, "indisponible"),
+            (AsyncMock(side_effect=TimeoutError), "Délai"),
+            (AsyncMock(return_value={"error": "PRIVATE"}), "non reçue"),
+            (AsyncMock(side_effect=ValueError("PRIVATE")), "indisponible"),
+        ]:
+            policy = pipe.Permissions(pipe.Preferences(), call, AsyncMock())
+            for tool, label in [("exec_command", reason), ("PRIVATE", "non prise en charge")]:
+                result = await policy.decide(
+                    dict(subtype="can_use_tool", tool_name=tool, input={"cmd": "PRIVATE"}), {}
+                )
+                self.assertIn(label, result)
+                self.assertNotIn("PRIVATE", result)
 
     async def test_fail_closed(self):
         await self.ask(uid="other")
