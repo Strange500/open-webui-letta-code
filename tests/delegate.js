@@ -7,6 +7,13 @@ class DeterministicPongExecutor {
         tool_call_id:id,name,arguments:JSON.stringify(args)}},
       {message_type:"stop_reason",stop_reason:"requires_approval"}
     ]);
+    if (input.includes("verified-blob")) return say("read file");
+    if (input.includes("fixture-github")) {
+      if (!body.client_tools.some(t => t.name === "GitHubRead")) return say("missing");
+      return webCall("call-github", "GitHubRead", {
+        repo:"example/project", action:"file", target:"main:demo.py", page:1
+      });
+    }
     if (input.includes("fixture-web")) {
       if (!["PublicSearch","PublicFetch"].every(name => body.client_tools.some(t => t.name === name)))
         return say("missing");
