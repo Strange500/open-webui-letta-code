@@ -1144,6 +1144,22 @@ class Approvals(unittest.IsolatedAsyncioTestCase):
         for marker in ("PRIVATE", "letta-token", "example.invalid", "cookie", "memfs"):
             self.assertNotIn(marker, trace)
 
+    async def test_explicit_runtime_directory_and_late_true(self):
+        async def late(event):
+            self.assertEqual(event["data"]["tool_call"]["arguments"],
+                             {"Commande": "pwd", "Dossier": "/data"})
+            try:
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                return True
+
+        self.call.side_effect = late
+        with patch.object(pipe, "CONFIRM_SECONDS", 0.01):
+            reply = await self.respond(self.event("exec_command", dict(cmd="pwd", workdir="/data")))
+        self.call.assert_awaited_once()
+        self.assertEqual(reply["behavior"], "deny")
+        self.assertIn("Délai", reply["message"])
+
     async def test_parallel_replies_are_one_shot(self):
         pending = {key: asyncio.get_running_loop().create_future() for key in ("pwd", "date -u")}
 

@@ -531,7 +531,7 @@ def command_preview(tool, args, cwd):
     if cwd != "/data":
         workspace(cwd, directory=True)
     info = {"Commande": cmd}
-    if "workdir" in args:
+    if "workdir" in args and args["workdir"] != cwd:
         # resolveShellWorkdir falls back to the runtime cwd if unavailable.
         info["Dossier"] = workspace(args["workdir"], directory=True)
         info["Sinon"] = cwd
@@ -617,7 +617,7 @@ def preview(tool, args, message, cwd):
         return "Lancer un enfant local", {
             "Type": kind,
             "Mode": "unrestricted · sans autre accord",
-            "Droits": ("Web et messages, sans shell, fichiers ni délégation" if limited else
+            "Droits": ("Web si disponible et messages, sans shell, fichiers ni délégation" if limited else
                        "Shell, réseau, lecture et écriture, tâches, messages et sous-délégation"),
             "Modèle": "hérité" if args.get("model", "inherit") == "inherit" else args["model"],
             "Mission": source_lines(args.get("prompt"), message),
@@ -639,7 +639,7 @@ async def confirm(call, tool, operation, fields):
     # ConfirmDialog slot renders name and arguments as text, outside Markdown.
     name = f"{tool} · {operation} · une fois"
     if len(json.dumps(fields, ensure_ascii=False)) > 384:
-        return NARROW
+        return "Aperçu trop long. Demandez une cible plus courte."
     try:
         async with asyncio.timeout(CONFIRM_SECONDS) as timer:
             result = await call({
