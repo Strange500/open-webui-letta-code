@@ -703,16 +703,46 @@ def format_count(value):
     return f"{value:,}".replace(",", " ")
 
 
+def webui_usage(usage):
+    # WebUI 0.14.1 recomputes total from canonical input + output on stream.
+    # Preserve the raw Letta alias. Only restore cache when the total proves
+    # it was excluded, never add reasoning or assume absent fields are zero.
+    native = usage.copy()
+    if "prompt_tokens" in usage and "completion_tokens" in usage:
+        prompt = usage["prompt_tokens"]
+        output = usage["completion_tokens"]
+        total = usage.get("total_tokens")
+        cache = usage.get("cached_input_tokens", 0) + usage.get("cache_write_tokens", 0)
+        if cache and total == prompt + cache + output:
+            native["input_tokens"] = prompt + cache
+        elif (total and total != prompt + output) or (cache and not total):
+            native["incomplete"] = True
+    # Avoid WebUI inventing a total from an ambiguous cache split.
+    if native.get("incomplete") and "prompt_tokens" in native:
+        native["letta_prompt_tokens"] = native.pop("prompt_tokens")
+    return native
+
+
 def usage_labels(usage):
     details = []
-    for key, label in (("prompt_tokens", "entrée"), ("cached_input_tokens", "cache lu"),
+    native = webui_usage(usage)
+    if "input_tokens" in native:
+        details.append(f'entrée cache compris {format_count(native["input_tokens"])}')
+    prompt_label = "hors cache" if "input_tokens" in native else "entrée Letta"
+    for key, label in (("prompt_tokens", prompt_label), ("cached_input_tokens", "cache lu"),
                        ("cache_write_tokens", "cache écrit"), ("completion_tokens", "sortie"),
                        ("reasoning_tokens", "raisonnement")):
         if key in usage:
-            details.append(f"{label} {format_count(usage[key])}")
+            value = format_count(usage[key])
+            if not usage[key] and key in ("cached_input_tokens", "cache_write_tokens", "reasoning_tokens"):
+                value = "0 ou inconnu"
+            details.append(f"{label} {value}")
     summary = ["Terminé"]
+    if native.get("incomplete"):
+        summary.append("compteurs parent partiels")
     if "total_tokens" in usage:
-        summary.append(f'parent {format_count(usage["total_tokens"])} tokens')
+        total = usage["total_tokens"]
+        summary.append(f"parent {format_count(total)} tokens" if total else "total parent inconnu")
     if "context_tokens" in usage and usage["context_tokens"] != usage.get("total_tokens"):
         summary.append(f'contexte ≈ {format_count(usage["context_tokens"])} tokens')
     return " · ".join(details), " · ".join(summary)
@@ -1111,6 +1141,7 @@ class Turn:
         self.pending = set()
         self.finished = set()
         self.usage = {}
+        self.phase_totals = []
         self.followup = False
         self.separator = False
         self.spoke = False
@@ -1213,7 +1244,8 @@ class Turn:
                 if counter(child.get("duration_ms")):
                     details.append(f'{child["duration_ms"] / 1000:.1f} s')
                 if self.permissions.preferences.statistics and counter(child.get("total_tokens")):
-                    details.append(f'{child["total_tokens"]} tokens')
+                    total = child["total_tokens"]
+                    details.append(f"{total} tokens" if total else "tokens inconnus")
             await self.status(" · ".join(details))
             if changed and state not in ACTIVE:
                 self.followup = True
@@ -1294,7 +1326,13 @@ class Turn:
                 # Prefer terminal counters per field when both paths report them.
                 terminal_usage = {}
                 add_usage(terminal_usage, e.get("usage"))
-                add_usage(self.usage, streamed_usage | terminal_usage)
+                # Listener buffers are initialized to zero even for missing
+                # details. A terminal zero cannot invalidate a positive delta.
+                reported = streamed_usage | {
+                    k: v for k, v in terminal_usage.items() if v or k not in streamed_usage
+                }
+                add_usage(self.usage, reported)
+                self.phase_totals.append(reported.get("total_tokens"))
                 streamed_usage.clear()
                 terminal_notice = None
                 require(len(self.finished) <= 32)
@@ -1446,6 +1484,14 @@ async def execute(ledger, agent, mid, path, profile, status, call, preferences=N
             ledger.complete(mid, path, "".join(chunks))
             if preferences.statistics and usage is not None:
                 usage.update(turn.usage)
+                if len(turn.phase_totals) > 1:
+                    initial, *followups = turn.phase_totals
+                    first = format_count(initial) if initial else "inconnu"
+                    synthesis = format_count(sum(followups)) if all(followups) else "inconnue"
+                    if not initial or not all(followups):
+                        usage.pop("total_tokens", None)
+                        usage["incomplete"] = True
+                    await status(f"Tokens du parent · initial {first} · synthèse ({len(followups)}) {synthesis}")
             if preferences.quota:
                 await show_quota(ws, status)
 
@@ -1554,7 +1600,7 @@ class Pipe:
             if details:
                 await status("Tokens du parent · " + details)
             if usage and body.get("stream"):
-                yield {"choices": [], "usage": usage}
+                yield {"choices": [], "usage": webui_usage(usage)}
             await status(summary, True)
         except Refused as error:
             yield "\n\n⚠ " + str(error)
