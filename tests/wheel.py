@@ -21,6 +21,41 @@ async def status(label):
     print(label)
 
 
+def stub_responses(app):
+    js = app.read_text()
+    hook = "client.responses.create(params, requestOptions).withResponse()"
+    memory = "content: injectCoreMemory(options.agent.system, coreMemory),"
+    assert js.count(hook) == 2 and js.count(memory) == 1
+    js = js.replace(hook, "fixtureResponse(params, model, apiKey)")
+    js = js.replace(memory, "content: injectCoreMemory(options.agent.system, fixtureMemory = coreMemory),")
+    shebang, _, body = js.partition("\n")
+    app.write_text(shebang + "\n" + Path(__file__).with_name("responses.js").read_text() + body)
+
+
+async def check_responses(agent):
+    path = []
+    with closing(sqlite3.connect(":memory:")) as db, patch.dict(
+        os.environ, PERSONNEL_GITHUB_REPOS="example/project"
+    ):
+        for index in range(3):
+            mid = f"a{index}"
+            path.append((f"u{index}", "user", "Reply OK"))
+            counts = {}
+            output = "".join([part async for part in pipe.execute(
+                pipe.Ledger(db, "responses"), agent, mid, path, "default",
+                status, lambda _: False, usage=counts
+            )])
+            assert output == "OK"
+            path.append((mid, "assistant", output))
+            assert counts == dict(
+                prompt_tokens=4712 if index == 2 else 21224,
+                completion_tokens=5, total_tokens=21229, context_tokens=21229,
+                cached_input_tokens=16384 if index == 2 else 0,
+                cache_write_tokens=128 if index == 2 else 0,
+                reasoning_tokens=3 if index == 2 else 0,
+            ), counts
+
+
 async def run(home, payload):
     cli = [payload / "bin/node", payload / "app/letta.js", "--backend", "local"]
     env = dict(
@@ -78,18 +113,23 @@ async def run(home, payload):
         "gpt-6-luna-low": ("red", "Only RED"),
         "gpt-6.1-sol-medium": ("blue", "Only BLUE"),
     }
-    for iteration in range(3):
+    copy = home / "fixture"
+    app = copy / "app/letta.js"
+    for iteration in range(4):
         if iteration == 2:
             # Replace only the deterministic provider in a private copy. Keep the
             # actual tool runner, queue, listener and local backend unmodified.
-            copy = home / "fixture"
             shutil.copytree(payload, copy)
-            app = copy / "app/letta.js"
             js = app.read_text()
             a = js.index("class DeterministicPongExecutor {")
             b = js.index("function isReflectionTurn", a)
             app.write_text(js[:a] + Path(__file__).with_name("delegate.js").read_text() + js[b:])
             cli[1] = app
+        elif iteration == 3:
+            # Exercise the actual Responses adapter in the disposable home.
+            shutil.copyfile(payload / "app/letta.js", app)
+            stub_responses(app)
+            del env["LETTA_LOCAL_BACKEND_EXECUTOR"]
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -118,6 +158,16 @@ async def run(home, payload):
                     if sock.connect_ex(("127.0.0.1", port)) == 0:
                         break
                 await asyncio.sleep(0.1)
+            if iteration == 3:
+                await check_responses(agent)
+                rows = (home / "sizes.jsonl").read_text().splitlines()
+                assert len(rows) == 3
+                for index, line in enumerate(rows):
+                    sizes = json.loads(line)
+                    assert bool(sizes["history"]) == bool(index)
+                    assert all(pipe.counter(v) for v in sizes.values())
+                    print("fixture sizes", sizes)
+                continue
             if iteration == 2:
                 async with pipe.aiohttp.ClientSession() as session:
                     async with await pipe.connect(session) as ws:
@@ -138,7 +188,7 @@ async def run(home, payload):
                 confirmations = []
 
                 async def reject(event):
-                    confirmations.append(event["data"]["title"])
+                    confirmations.append(event["data"]["tool_call"]["name"])
                     return False
 
                 with closing(sqlite3.connect(home / "test.db")) as db:
@@ -171,7 +221,7 @@ async def run(home, payload):
 
                     async def consent(event):
                         assert event["type"] == "confirmation"
-                        assert "main:demo.py" in event["data"]["message"]
+                        assert event["data"]["tool_call"]["arguments"]["Cible"] == "main:demo.py"
                         return True
 
                     with patch.dict(os.environ, PERSONNEL_GITHUB_REPOS="example/project"), patch(
@@ -183,6 +233,20 @@ async def run(home, payload):
                         )]
                         read.assert_awaited_once()
                         assert result == ["read file"], result
+                    async def decline_worker(event):
+                        assert event["type"] == "confirmation"
+                        fields = event["data"]["tool_call"]["arguments"]
+                        assert fields["Type"] == "general-purpose"
+                        assert "unrestricted" in fields["Mode"] and "Shell" in fields["Droits"]
+                        assert "PRIVATE" not in str(event) and "fixture-manual" not in str(event)
+                        return False
+
+                    result = [part async for part in pipe.execute(
+                        pipe.Ledger(db, "manual"), agent, "turn",
+                        [("u", "user", "fixture-manual")], "default", track, decline_worker,
+                        preferences=pipe.Preferences(preset="Prudent"),
+                    )]
+                    assert "Refus utilisateur" in states and not any("Agent " in s for s in states)
                     counts = {}
                     output = [part async for part in pipe.execute(
                         pipe.Ledger(db, "counts"), agent, "turn",

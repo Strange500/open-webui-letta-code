@@ -45,6 +45,11 @@ class DeterministicPongExecutor {
       ]);
     }
     if (hasApprovalResults(body)) return say("launched");
+    if (input.includes("fixture-manual")) {
+      return webCall("call-manual", "Agent", {
+        subagent_type:"general-purpose", description:"PRIVATE", prompt:"fixture-manual"
+      });
+    }
     if (input.includes("task-notification")) {
       const results = JSON.stringify(history) + input;
       return say(results.includes("worker-result-a") && results.includes("worker-result-b") && results.includes("worker-result-c")

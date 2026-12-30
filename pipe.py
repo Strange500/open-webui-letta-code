@@ -376,7 +376,7 @@ async def start(ws, agent, cid, web=False, dev=None):
     )
     children = state["update_subagent_state"]["subagents"]
     require(not any(c["status"] in ACTIVE for c in children))
-    return runtime, response, {c["subagent_id"] for c in children}
+    return runtime, response, {c["subagent_id"] for c in children}, device.get("current_working_directory")
 
 
 async def select(ws, runtime, response, profile):
@@ -477,26 +477,187 @@ def automatic(tool, args, preset):
     return False
 
 
-async def confirm(call, tool, description):
+# The browser may log the entire event. Project known fields, never serialize a
+# request, diff, suggested rule, description, file body or worker prompt into it.
+CONFIRM_SECONDS = 60
+NARROW = "Action refusée. Précisez une seule opération simple dans /data/workspace."
+QUOTE = "Action refusée. Reprenez le texte exact du dernier message, sur des lignes distinctes."
+PRIVATE_NAME = re.compile(
+    r"auth|token|secret|cookie|passw|passwd|credential|private|memfs|memory|session|bearer|"
+    r"login|signin|callback|verify|magic|gh[pousr]_|github_pat_|\bsk-|api[_-]?key|id_rsa|\.pem|\.key", re.I
+)
+
+
+def workspace(path, *, directory=False):
+    require(isinstance(path, str) and len(path) <= 96 and not PRIVATE_NAME.search(path), NARROW)
+    if directory and path == "/data/workspace":
+        return path
+    require(re.fullmatch(r"/data/workspace/(?:[A-Za-z0-9_-]{1,24}/){0,3}"
+                         r"[A-Za-z0-9_-]{1,24}(?:\.[A-Za-z0-9]{1,8})?", path), NARROW)
+    return path
+
+
+def source_lines(value, message):
+    """Point to the exact user text without reprinting it in browser events."""
+    require(isinstance(value, str) and 0 < len(value) <= 1200 and value.strip()
+            and value.replace("\n", " ").isprintable(), QUOTE)
+    text = value.removesuffix("\n")
+    pos = ("\n" + message + "\n").find("\n" + text + "\n")
+    require(pos >= 0, QUOTE)
+    start = message.count("\n", 0, pos) + 1
+    end = start + text.count("\n")
+    lines = f"ligne {start}" if start == end else f"lignes {start} à {end}"
+    suffix = " + saut final" if value.endswith("\n") else ""
+    return f"Votre message, {lines} · {len(value)} car.{suffix}"
+
+
+def command_preview(tool, args, cwd):
+    bash = tool == "Bash"
+    field = "command" if bash else "cmd"
+    flags = {"run_in_background"} if bash else {"login", "tty"}
+    numbers = {"timeout": 600000} if bash else {"yield_time_ms": 30000, "max_output_tokens": 10000}
+    allowed = {field, "description", *flags, *numbers}
+    if not bash:
+        allowed.update(("workdir", "shell"))
+    require(args.keys() <= allowed and all(type(args[k]) is bool for k in flags & args.keys())
+            and all(type(args[k]) is int and 0 < args[k] <= numbers[k] for k in numbers.keys() & args.keys())
+            and args.get("shell", "/bin/bash") in ("/bin/sh", "/bin/bash"), NARROW)
+    cmd = args.get(field)
+    require(isinstance(cmd, str) and 0 < len(cmd) <= 120, NARROW)
+    # No splitting, quoting or truncation of arbitrary shell programs. Only
+    # reproduce a complete command from this small, literal grammar.
+    if cmd not in ("pwd", "date -u", "letta model list", "git status", "git status --short",
+                   "git diff --stat", "ls", "ls -la"):
+        match = re.fullmatch(r"(ls(?: -la)?|wc -l|cat|touch|rm) (/[^ ]+)", cmd)
+        require(match, NARROW)
+        workspace(match[2], directory=match[1].startswith("ls"))
+    if cwd != "/data":
+        workspace(cwd, directory=True)
+    info = {"Commande": cmd}
+    if "workdir" in args and args["workdir"] != cwd:
+        # resolveShellWorkdir falls back to the runtime cwd if unavailable.
+        info["Dossier"] = workspace(args["workdir"], directory=True)
+        info["Sinon"] = cwd
+    else:
+        info["Dossier"] = cwd
+    labels = {
+        "timeout": "Délai (ms)", "run_in_background": "Arrière-plan", "login": "Shell login",
+        "shell": "Shell", "tty": "Terminal", "yield_time_ms": "Attente (ms)",
+        "max_output_tokens": "Sortie (tokens)",
+    }
+    for key in sorted(args.keys() & labels.keys()):
+        value = args[key]
+        info[labels[key]] = ("oui" if value else "non") if key in flags else value
+    return info
+
+
+def patch_preview(args, message):
+    patch = args.get("input")
+    require(set(args) == {"input"} and isinstance(patch, str) and len(patch) <= 2600, NARROW)
+    lines = patch.removesuffix("\n").split("\n")
+    require(len(lines) >= 3 and lines[0] == "*** Begin Patch" and lines[-1] == "*** End Patch", NARROW)
+    header = re.fullmatch(r"\*\*\* (Add|Delete|Update) File: (.+)", lines[1])
+    require(header, NARROW)
+    path, body = workspace(header[2]), lines[2:-1]
+    if header[1] == "Delete":
+        require(not body, NARROW)
+        return "Supprimer le fichier", {"Fichier entier": path}
+    if header[1] == "Add":
+        require(body and all(line.startswith("+") for line in body), NARROW)
+        content = "".join(line[1:] + "\n" for line in body)
+        return "Créer ou écraser", {"Fichier": path, "Contenu": source_lines(content, message)}
+    # One contiguous replacement only. Reject moves, context, secondary
+    # operations (including indented headers) and unrepresented hunks.
+    if body[:1] == ["@@"]:
+        body = body[1:]
+    require(re.fullmatch(r"-+\+*", "".join(line[:1] or " " for line in body)), NARROW)
+    before = "\n".join(line[1:] for line in body if line.startswith("-"))
+    after = [line[1:] for line in body if line.startswith("+")]
+    return "Modifier un bloc", {
+        "Fichier": path, "Retirer": source_lines(before, message),
+        "Insérer": source_lines("\n".join(after), message) if after else "Rien",
+    }
+
+
+def preview(tool, args, message, cwd):
+    if tool in ("Bash", "exec_command"):
+        fields = command_preview(tool, args, cwd)
+        verb = fields["Commande"].split()[0]
+        action = {"rm": "Supprimer un fichier", "touch": "Créer ou horodater un fichier",
+                  "cat": "Lire le fichier", "wc": "Compter les lignes"}.get(verb, "Exécuter")
+        return f"{action} · conteneur", fields
+    if tool in ("ApplyPatch", "apply_patch"):
+        return patch_preview(args, message)
+    if tool in ("Read", "Write", "Edit"):
+        info = {"Fichier": workspace(args.get("file_path"))}
+        if tool == "Read":
+            require(args.keys() <= {"file_path", "offset", "limit"}, NARROW)
+            for key in ("offset", "limit"):
+                if key in args:
+                    require(type(args[key]) is int and 0 < args[key] <= 1000000, NARROW)
+                    info[key] = args[key]
+            return "Lire dans le conteneur", info
+        if tool == "Write":
+            require(set(args) == {"file_path", "content"}, NARROW)
+            content = args["content"]
+            info["Contenu"] = source_lines(content, message) if content != "" else "Fichier vide"
+            return "Créer ou écraser en entier", info
+        old, new = args.get("old_string"), args.get("new_string")
+        require(args.keys() <= {"file_path", "old_string", "new_string", "replace_all"}
+                and type(args.get("replace_all", False)) is bool and old != new
+                and isinstance(old, str) and "\\" not in old, NARROW)
+        info["Occurrences"] = "Toutes" if args.get("replace_all") else "Une"
+        info["Ancien texte"] = source_lines(old, message)
+        info["Nouveau texte"] = source_lines(new, message) if new != "" else "Suppression"
+        return "Remplacer", info
+    if tool in DELEGATE:
+        kind = args.get("subagent_type")
+        limited = kind == WORKER and os.environ.get("PERSONNEL_RESEARCH") == "1"
+        require((limited or kind == "general-purpose")
+                and args.keys() <= {"subagent_type", "model", "prompt", "description"}
+                and isinstance(args.get("description"), str) and args["description"].strip(),
+                "Droits inconnus. Demandez un nouvel agent local de type connu.")
+        return "Lancer un enfant local", {
+            "Type": kind,
+            "Mode": "unrestricted · sans autre accord",
+            "Droits": ("Web si disponible et messages, sans shell, fichiers ni délégation" if limited else
+                       "Shell, réseau, lecture et écriture, tâches, messages et sous-délégation"),
+            "Modèle": "hérité" if args.get("model", "inherit") == "inherit" else args["model"],
+            "Mission": source_lines(args.get("prompt"), message),
+        }
+    if tool in ("Glob", "Grep") and set(args) == {"pattern", "path"}:
+        return "Rechercher dans le conteneur", {
+            "Cible": workspace(args["path"], directory=True),
+            "Motif": source_lines(args["pattern"], message),
+        }
+    if tool == "web_search" and set(args) == {"query"}:
+        return "Envoyer au moteur Web de Letta", {"Requête": source_lines(args["query"], message)}
+    raise Refused(NARROW)
+
+
+async def confirm(call, tool, operation, fields):
     if not call:
         return "Interface indisponible"
+    # Chat.svelte queues and keys tool_call by WebUI interaction_id. Its
+    # ConfirmDialog slot renders name and arguments as text, outside Markdown.
+    name = f"{tool} · {operation} · une fois"
+    if len(json.dumps(fields, ensure_ascii=False)) > 384:
+        return "Aperçu trop long. Demandez une cible plus courte."
     try:
-        async with asyncio.timeout(60):
-            result = await call(
-                {
-                    "type": "confirmation",
-                    "data": {
-                        "title": f"Letta · {tool}",
-                        "message": (f"Lecture publique sur api.github.com · {description}. Autoriser une fois ?"
-                                    if tool == GITHUB else
-                                    f"{description}. Autoriser une fois ? Arguments masqués. En cas de doute, refusez."),
-                    },
-                }
-            )
+        async with asyncio.timeout(CONFIRM_SECONDS) as timer:
+            result = await call({
+                "type": "confirmation",
+                "data": {
+                    "tool_call": {"name": name, "arguments": fields},
+                    "timeout_ms": CONFIRM_SECONDS * 1000,
+                },
+            })
     except TimeoutError:
         return "Délai de confirmation dépassé"
     except Exception:
         return "Confirmation indisponible"
+    if timer.expired() or asyncio.get_running_loop().time() >= timer.when():
+        return "Délai de confirmation dépassé"
     if result is True:
         return None
     if result is False:
@@ -518,9 +679,10 @@ class Permissions:
         self.reserved = set()
         self.seen = set()
 
-    async def decide(self, request, children):
+    async def decide(self, request, children, *, message="", cwd=None):
         tool = request.get("tool_name")
         args = request.get("input")
+        tid = request.get("tool_call_id")
         if (
             request.get("subtype") != "can_use_tool"
             or not isinstance(tool, str)
@@ -529,13 +691,14 @@ class Permissions:
             or not isinstance(args, dict)
         ):
             return "Demande non prise en charge"
+        if not isinstance(tid, str) or not tid.strip() or tid in self.seen:
+            return "Demande non corrélée ou répétée"
+        self.seen.add(tid)
         if tool in (SEARCH, FETCH, GITHUB):
             # Grant dispatch only. The actual outbound query needs an interactive
             # approval in Turn.external, even in Autonome mode.
-            tid = request.get("tool_call_id")
             field = "query" if tool == SEARCH else "url"
-            if (not self.search_enabled or not self.preferences.web or not isinstance(tid, str) or not tid
-                    or tid in self.search_calls):
+            if not self.search_enabled or not self.preferences.web:
                 return "Recherche refusée"
             if tool == GITHUB:
                 if not github_allowed(args):
@@ -554,22 +717,7 @@ class Permissions:
             return {"behavior": "allow"}
         if automatic(tool, args, self.preferences.preset):
             return {"behavior": "allow"}
-        description = TOOLS[tool]
-        if tool in ("Bash", "exec_command") and automatic(tool, args, "Autonome"):
-            description = "Commande exacte · " + args.get("cmd", args.get("command", ""))
-        elif tool in ("Bash", "exec_command"):
-            description = "Commande libre dans le conteneur · peut modifier les fichiers et accéder au réseau"
-        elif tool in ("Read", "Write", "Edit"):
-            path = args.get("file_path")
-            note = isinstance(path, str) and NOTE.fullmatch(path)
-            description += " · note de travail" if note else " · hors des notes autorisées"
-        elif tool in ("ApplyPatch", "apply_patch"):
-            description = "Patch · peut modifier ou supprimer plusieurs fichiers"
         if tool in DELEGATE:
-            tid = request.get("tool_call_id")
-            if not isinstance(tid, str) or not tid or tid in self.seen:
-                return "Délégation non corrélée ou répétée"
-            self.seen.add(tid)
             limit = self.preferences.parallel
             if limit and len(self.reserved) + sum(s in ACTIVE for s in children.values()) >= limit:
                 return f"Limite configurée de {limit} agent(s) simultané(s) atteinte"
@@ -578,11 +726,11 @@ class Permissions:
             model = args.get("model", "inherit")
             if model == "inherit":
                 label = "modèle hérité"
-            elif isinstance(model, str) and MODEL_ID.fullmatch(model):
+            elif (isinstance(model, str) and MODEL_ID.fullmatch(model)
+                  and model.removeprefix("openai/") in PROFILES):
                 label = model
             else:
                 return "Modèle de délégation non pris en charge"
-            await self.status(f"Délégation demandée · {label}")
             if (
                 self.preferences.preset != "Prudent"
                 and self.preferences.delegation
@@ -598,26 +746,42 @@ class Permissions:
                 self.reserved.add(tid)
                 await self.status(f"Recherche déléguée · {label}")
                 return {"behavior": "allow", "updated_input": dict(args, subagent_type=WORKER)}
-            description = f"Délégation · {label} · cet agent peut disposer du shell et écrire sans autre confirmation"
-        refusal = await confirm(self.call, tool, description)
-        if refusal:
-            return refusal
+        try:
+            operation, fields = preview(tool, args, message, cwd)
+        except Refused as exc:
+            return str(exc)
         if tool in DELEGATE:
             self.reserved.add(tid)
+        refusal = await confirm(self.call, tool, operation, fields)
+        if refusal:
+            self.reserved.discard(tid)
+            return refusal
         return {"behavior": "allow"}
 
-    async def respond(self, ws, event, children):
-        decision = await self.decide(event["request"], children)
+    async def respond(self, ws, event, children, **context):
+        # 0.34.12 derives the request ID from the call ID. Keep the original
+        # routing even on failure. Never accept permission suggestions.
+        runtime = event["runtime"].copy()
+        rid = event.get("request_id")
+        require(isinstance(rid, str) and rid, "Confirmation non corrélée.")
+        request = event.get("request")
+        decision = "Demande non corrélée ou répétée"
+        tid = request.get("tool_call_id") if isinstance(request, dict) else None
+        if isinstance(tid, str) and rid == "perm-" + tid:
+            snapshot = digest([runtime, rid, request])
+            decision = await self.decide(request, children, **context)
+            if snapshot != digest([event.get("runtime"), event.get("request_id"), event.get("request")]):
+                decision = "Demande modifiée pendant la confirmation"
         if isinstance(decision, str):
             await self.status(decision)
             decision = {"behavior": "deny", "message": decision}
         await ws.send_json(
             {
                 "type": "input",
-                "runtime": event["runtime"],
+                "runtime": runtime,
                 "payload": {
                     "kind": "approval_response",
-                    "request_id": event["request_id"],
+                    "request_id": rid,
                     "decision": decision,
                 },
             }
@@ -717,16 +881,46 @@ def format_count(value):
     return f"{value:,}".replace(",", " ")
 
 
+def webui_usage(usage):
+    # WebUI 0.14.1 recomputes total from canonical input + output on stream.
+    # Preserve the raw Letta alias. Only restore cache when the total proves
+    # it was excluded, never add reasoning or assume absent fields are zero.
+    native = usage.copy()
+    if "prompt_tokens" in usage and "completion_tokens" in usage:
+        prompt = usage["prompt_tokens"]
+        output = usage["completion_tokens"]
+        total = usage.get("total_tokens")
+        cache = usage.get("cached_input_tokens", 0) + usage.get("cache_write_tokens", 0)
+        if cache and total == prompt + cache + output:
+            native["input_tokens"] = prompt + cache
+        elif (total and total != prompt + output) or (cache and not total):
+            native["incomplete"] = True
+    # Avoid WebUI inventing a total from an ambiguous cache split.
+    if native.get("incomplete") and "prompt_tokens" in native:
+        native["letta_prompt_tokens"] = native.pop("prompt_tokens")
+    return native
+
+
 def usage_labels(usage):
     details = []
-    for key, label in (("prompt_tokens", "entrée"), ("cached_input_tokens", "cache lu"),
+    native = webui_usage(usage)
+    if "input_tokens" in native:
+        details.append(f'entrée cache compris {format_count(native["input_tokens"])}')
+    prompt_label = "hors cache" if "input_tokens" in native else "entrée Letta"
+    for key, label in (("prompt_tokens", prompt_label), ("cached_input_tokens", "cache lu"),
                        ("cache_write_tokens", "cache écrit"), ("completion_tokens", "sortie"),
                        ("reasoning_tokens", "raisonnement")):
         if key in usage:
-            details.append(f"{label} {format_count(usage[key])}")
+            value = format_count(usage[key])
+            if not usage[key] and key in ("cached_input_tokens", "cache_write_tokens", "reasoning_tokens"):
+                value = "0 ou inconnu"
+            details.append(f"{label} {value}")
     summary = ["Terminé"]
+    if native.get("incomplete"):
+        summary.append("compteurs parent partiels")
     if "total_tokens" in usage:
-        summary.append(f'parent {format_count(usage["total_tokens"])} tokens')
+        total = usage["total_tokens"]
+        summary.append(f"parent {format_count(total)} tokens" if total else "total parent inconnu")
     if "context_tokens" in usage and usage["context_tokens"] != usage.get("total_tokens"):
         summary.append(f'contexte ≈ {format_count(usage["context_tokens"])} tokens')
     return " · ".join(details), " · ".join(summary)
@@ -1167,7 +1361,9 @@ async def search(query, call, status, *, suggested=False, links=None):
         require(query.strip(), "Champ vide. Saisissez les mots à rechercher.")
         query = query.strip()
     else:
-        refusal = await confirm(call, name, f"Envoyer la première ligne après !web à {name}")
+        refusal = await confirm(call, "!web", "Envoyer la première ligne après !web", {
+            "Destination": name, "Requête": f"{len(query)} caractères",
+        })
         if refusal:
             raise Refused(refusal)
     require(0 < len(query) <= 240 and query.isprintable(), "Requête invalide (1 à 240 caractères).")
@@ -1212,7 +1408,8 @@ async def web_context(text, enabled, call, status, links=None):
 
 
 class Turn:
-    def __init__(self, runtime, previous, status, call, preferences):
+    def __init__(self, runtime, previous, status, call, preferences, cwd=None):
+        self.cwd = cwd
         self.runtime = runtime
         self.previous = previous
         self.status = status
@@ -1226,6 +1423,7 @@ class Turn:
         self.pending = set()
         self.finished = set()
         self.usage = {}
+        self.phase_totals = []
         self.followup = False
         self.separator = False
         self.spoke = False
@@ -1237,7 +1435,14 @@ class Turn:
         url = page_url(raw)
         preset = self.permissions.preferences.preset
         if preset == "Prudent" or (preset == "Standard" and not from_search):
-            refusal = await confirm(self.permissions.call, FETCH, f"Lire une page de {url.raw_host}")
+            require(not url.query_string and not PRIVATE_NAME.search(raw) and "#" not in raw
+                    and re.fullmatch(r"https?://[A-Za-z0-9.-]{1,96}(?:/[A-Za-z0-9._-]{0,32}){0,6}", str(url)),
+                    "Précisez une URL publique simple sans paramètres.")
+            links = re.findall(r"https?://[^\s<>]+", self.user_text)
+            target = f"Lien nº {links.index(raw) + 1} de votre message" if raw in links else url.raw_path
+            refusal = await confirm(self.permissions.call, FETCH, "Lire une page publique", {
+                "Site": str(url.origin()), "Cible": target, "Redirections": "Même hôte uniquement",
+            })
             if refusal == "Refus utilisateur":
                 raise Declined(refusal)
             if refusal:
@@ -1279,12 +1484,16 @@ class Turn:
                     "Appel Web indisponible ou répété.")
             self.search_ids.add(tid)
             require(isinstance(event.get("input"), dict), "Requête mal formée")
-            args = event["input"]
+            args = event["input"].copy()
             require(self.permissions.search_calls.get(tid) == (tool, args), "Appel Web non corrélé.")
             value = args.get("query" if tool == SEARCH else "url")
             if tool == GITHUB:
-                prompt = "{repo} · {action} · {target} · page {page}".format(**args)
-                refusal = await confirm(self.permissions.call, GITHUB, prompt)
+                require(github_allowed(args) and not PRIVATE_NAME.search(args["target"]),
+                        "GitHub · précisez une cible publique.")
+                refusal = await confirm(self.permissions.call, GITHUB, "Lire sur api.github.com", {
+                    "Dépôt": args["repo"], "Action": args["action"],
+                    "Cible": args["target"], "Page": args["page"],
+                })
                 if refusal == "Refus utilisateur":
                     raise Declined(refusal)
                 if refusal:
@@ -1295,9 +1504,10 @@ class Turn:
             else:
                 # A reformulation can reuse words from this user request, never memory.
                 words = set(re.findall(r"\w+", self.user_text.casefold()))
-                if not (0 < len(value) <= 240 and value.isprintable() and
-                        (value in self.user_text or (re.fullmatch(r"[\w .-]+", value)
-                         and set(re.findall(r"\w+", value.casefold())) <= words))):
+                if not (0 < len(value) <= 240 and value.isprintable()
+                        and re.fullmatch(r"[\w .-]+", value) and not PRIVATE_NAME.search(self.user_text)
+                        and not PRIVATE_NAME.search(value) and "://" not in self.user_text
+                        and set(re.findall(r"\w+", value.casefold())) <= words):
                     value = ""
                 text = await search(value, self.permissions.call, self.status,
                                     suggested=True, links=self.links)
@@ -1345,7 +1555,8 @@ class Turn:
                 if counter(child.get("duration_ms")):
                     details.append(f'{child["duration_ms"] / 1000:.1f} s')
                 if self.permissions.preferences.statistics and counter(child.get("total_tokens")):
-                    details.append(f'{child["total_tokens"]} tokens')
+                    total = child["total_tokens"]
+                    details.append(f"{total} tokens" if total else "tokens inconnus")
             await self.status(" · ".join(details))
             if changed and state not in ACTIVE:
                 self.followup = True
@@ -1385,7 +1596,9 @@ class Turn:
                 await self.external(ws, e)
             elif kind == "control_request":
                 self.separator |= self.spoke
-                await self.permissions.respond(ws, e, self.children)
+                await self.permissions.respond(ws, e, self.children, message=self.user_text, cwd=self.cwd)
+            elif kind == "update_device_status":
+                self.cwd = e["device_status"].get("current_working_directory", self.cwd)
             elif kind == "update_subagent_state":
                 await self.snapshot(e["subagents"])
             elif kind == "update_queue":
@@ -1426,7 +1639,13 @@ class Turn:
                 # Prefer terminal counters per field when both paths report them.
                 terminal_usage = {}
                 add_usage(terminal_usage, e.get("usage"))
-                add_usage(self.usage, streamed_usage | terminal_usage)
+                # Listener buffers are initialized to zero even for missing
+                # details. A terminal zero cannot invalidate a positive delta.
+                reported = streamed_usage | {
+                    k: v for k, v in terminal_usage.items() if v or k not in streamed_usage
+                }
+                add_usage(self.usage, reported)
+                self.phase_totals.append(reported.get("total_tokens"))
                 streamed_usage.clear()
                 terminal_notice = None
                 require(len(self.finished) <= 32)
@@ -1530,10 +1749,10 @@ async def execute(ledger, agent, mid, path, profile, status, call, preferences=N
     ) as session:
         ws = await connect(session)
         async with ws:
-            runtime, response, previous = await start(ws, agent, cid, web, dev)
+            runtime, response, previous, cwd = await start(ws, agent, cid, web, dev)
             selected = await select(ws, runtime, response, profile)
             await status(selected)
-            turn = Turn(runtime, previous, status, call, preferences)
+            turn = Turn(runtime, previous, status, call, preferences, cwd)
             turn.permissions.search_enabled = web
             turn.permissions.dev = dev
             turn.links = links
@@ -1580,6 +1799,14 @@ async def execute(ledger, agent, mid, path, profile, status, call, preferences=N
             ledger.complete(mid, path, "".join(chunks))
             if preferences.statistics and usage is not None:
                 usage.update(turn.usage)
+                if len(turn.phase_totals) > 1:
+                    initial, *followups = turn.phase_totals
+                    first = format_count(initial) if initial else "inconnu"
+                    synthesis = format_count(sum(followups)) if all(followups) else "inconnue"
+                    if not initial or not all(followups):
+                        usage.pop("total_tokens", None)
+                        usage["incomplete"] = True
+                    await status(f"Tokens du parent · initial {first} · synthèse ({len(followups)}) {synthesis}")
             if preferences.quota:
                 await show_quota(ws, status)
 
@@ -1688,7 +1915,7 @@ class Pipe:
             if details:
                 await status("Tokens du parent · " + details)
             if usage and body.get("stream"):
-                yield {"choices": [], "usage": usage}
+                yield {"choices": [], "usage": webui_usage(usage)}
             await status(summary, True)
         except Refused as error:
             yield "\n\n⚠ " + str(error)
