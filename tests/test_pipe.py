@@ -151,7 +151,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             elif kind == "chatgpt_usage_read":
                 self.assertEqual(m["target"], "local")
                 reply["success"] = self.scenario == "usage"
-                await ws.send_json(dict(reply, error="PRIVATE", usage=dict(
+                await ws.send_json(dict(reply, error={"code": self.scenario, "message": "PRIVATE"}, usage=dict(
                     primary=dict(usedPercent=32, windowDurationMins=300), summary="PRIVATE")))
             elif kind == "list_models":
                 await ws.send_json(
@@ -386,6 +386,23 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.scenario = "delta_only"
         parts = [p async for p in self.stream(streaming=True)]
         self.assertEqual(parts[-1]["usage"], dict(total_tokens=40, context_tokens=30, cached_input_tokens=4))
+
+    async def test_quota_diagnostics(self):
+        for code, expected in pipe.QUOTA_ERRORS.items():
+            self.scenario = code
+            self.events.clear()
+            await self.ask(code, valves=pipe.Preferences(quota=True))
+            self.assertIn(expected, str(self.events))
+            self.assertNotIn("PRIVATE", str(self.events))
+
+    def test_equal_context_is_not_repeated(self):
+        details, summary = pipe.usage_labels(dict(total_tokens=21235, context_tokens=21235,
+                                                  cached_input_tokens=20000, completion_tokens=12))
+        self.assertNotIn("contexte", summary)
+        self.assertIn("21 235", summary)
+        self.assertIn("cache lu 20 000", details)
+        self.assertIn("sortie 12", details)
+        self.assertNotIn("entrée", details)
 
     async def test_quota_failure_and_disabled_stats(self):
         prefs = pipe.Preferences(quota=True, statistics=False)

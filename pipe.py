@@ -593,17 +593,65 @@ def quota_label(data):
         if type(reset) in (float, int) and time.time() < reset < time.time() + 366 * 86400:
             label += time.strftime(" · renouvellement %d/%m %H:%M UTC", time.gmtime(reset))
         labels.append(label)
-    return "Quota ChatGPT · " + " / ".join(labels) if labels else "Quota ChatGPT indisponible"
+    return "Quota ChatGPT · " + " / ".join(labels) if labels else "Quota ChatGPT indisponible · aucune fenêtre communiquée"
+
+
+QUOTA_ERRORS = {
+    "not_connected": "profil OAuth local non reconnu",
+    "refresh_failed": "échec du renouvellement OAuth",
+    "unauthorized": "authentification refusée",
+    "forbidden": "accès aux statistiques refusé",
+    "rate_limited": "consultations trop fréquentes",
+    "network_error": "échec de la requête distante",
+    "bad_response": "réponse non reconnue",
+    "unsupported_target": "lecture locale non prise en charge",
+    "bad_request": "commande incompatible",
+}
 
 
 async def show_quota(ws, status):
+    # Correlate independently of normal commands so failure codes survive.
+    # Never include error.message, summary, credits or account metadata.
     label = "Quota ChatGPT indisponible"
-    # Optional, after completion. Letta owns credentials and its short-lived cache.
-    with suppress(Exception):
-        async with asyncio.timeout(3):
-            reply, _ = await request(ws, "chatgpt_usage_read", target="local")
-            label = quota_label(reply["usage"])
+    rid = uuid.uuid4().hex
+    try:
+        async with asyncio.timeout(6):
+            await ws.send_json(dict(type="chatgpt_usage_read", request_id=rid, target="local"))
+            while True:
+                reply = await receive(ws)
+                if (reply.get("type") == "chatgpt_usage_read_response"
+                        and reply.get("request_id") == rid):
+                    break
+            if reply.get("success") is True:
+                label = quota_label(reply["usage"])
+            else:
+                error = reply.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                label += " · " + QUOTA_ERRORS.get(code, "lecture impossible")
+    except TimeoutError:
+        label += " · délai dépassé"
+    except Exception:
+        label += " · liaison ou réponse invalide"
     await status(label)
+
+
+def format_count(value):
+    return f"{value:,}".replace(",", " ")
+
+
+def usage_labels(usage):
+    details = []
+    for key, label in (("prompt_tokens", "entrée"), ("cached_input_tokens", "cache lu"),
+                       ("cache_write_tokens", "cache écrit"), ("completion_tokens", "sortie"),
+                       ("reasoning_tokens", "raisonnement")):
+        if key in usage:
+            details.append(f"{label} {format_count(usage[key])}")
+    summary = ["Terminé"]
+    if "total_tokens" in usage:
+        summary.append(f'parent {format_count(usage["total_tokens"])} tokens')
+    if "context_tokens" in usage and usage["context_tokens"] != usage.get("total_tokens"):
+        summary.append(f'contexte ≈ {format_count(usage["context_tokens"])} tokens')
+    return " · ".join(details), " · ".join(summary)
 
 
 def search_public(query):
@@ -1236,14 +1284,12 @@ class Pipe:
                                 yield {"choices": [{"index": 0, "delta": {"content": part}}]}
                             else:
                                 yield part
-            summary = ["Terminé"]
+            details, summary = usage_labels(usage)
+            if details:
+                await status("Tokens du parent · " + details)
             if usage and body.get("stream"):
                 yield {"choices": [], "usage": usage}
-            if "total_tokens" in usage:
-                summary.append(f'parent {usage["total_tokens"]} tokens')
-            if "context_tokens" in usage:
-                summary.append(f'contexte ≈ {usage["context_tokens"]} tokens')
-            await status(" · ".join(summary), True)
+            await status(summary, True)
         except Refused as error:
             yield "\n\n⚠ " + str(error)
             await status("Interrompu", True)
