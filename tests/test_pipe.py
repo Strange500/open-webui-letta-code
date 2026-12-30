@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,9 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         (root / "agent-id").write_text("agent-local-owner")
         (root / "letta-token").write_text("test-only")
         self.chats = {}
+        self.locations = {}
+        self.origins = {}
+        self.folders = {}
         self.inputs = []
         self.updates = []
         self.created = []
@@ -39,7 +43,13 @@ class Contract(unittest.IsolatedAsyncioTestCase):
 
         async def lookup(chat, uid):
             if uid == "owner" and chat in self.chats:
-                return SimpleNamespace(chat={"history": {"messages": self.chats[chat]}})
+                return SimpleNamespace(
+                    id=chat, user_id=uid, folder_id=self.locations.get(chat),
+                    chat={"history": {"messages": self.chats[chat]},
+                          "originalChatId": self.origins.get(chat)},
+                )
+
+        self.folder_lookup = AsyncMock(side_effect=lambda fid, uid: self.folders.get(fid))
 
         app = web.Application()
         app.router.add_get("/ws", self.handler)
@@ -58,6 +68,9 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 {
                     "open_webui.models.chats": SimpleNamespace(
                         Chats=SimpleNamespace(get_chat_by_id_and_user_id=lookup)
+                    ),
+                    "open_webui.models.folders": SimpleNamespace(
+                        Folders=SimpleNamespace(get_folder_by_id_and_user_id=self.folder_lookup)
                     ),
                     "open_webui.utils.misc": SimpleNamespace(get_output_text=lambda items: ""),
                 },
@@ -114,6 +127,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(m["wait_for_replay"])
                 self.assertEqual(m["agent_id"], "agent-local-owner")
                 if "create_conversation" in m:
+                    self.assertEqual(m["create_conversation"], {"body": {}})
                     cid = f"local-conv-{len(self.created) + 1}"
                     self.created.append(cid)
                 else:
@@ -191,6 +205,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     await emit("turn_finished", turn_id="approval", stop_reason="end_turn")
                     continue
                 (user,) = m["payload"]["messages"]
+                self.assertEqual(user["role"], "user")
                 self.inputs.append((cid, user["content"]))
                 self.sent.set()
                 await ws.send_json(
@@ -335,6 +350,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         valves=None,
         streaming=False,
         text=None,
+        hint=None,
     ):
         data = self.chats.setdefault(chat, {})
         model = "personnel." + profile
@@ -346,9 +362,10 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             self.events.append(e["data"]["description"])
 
         return pipe.Pipe().pipe(
-            dict(model=model, stream=streaming),
+            dict(model=model, stream=streaming, messages=[dict(role="system", content="merged")]),
             dict(id=uid, role="admin", valves=valves or pipe.Preferences()),
-            dict(chat_id=chat, user_id=uid, message_id=mid, user_message_id=user, session_id="s"),
+            dict(chat_id=chat, user_id=uid, message_id=mid, user_message_id=user, session_id="s",
+                 folder_id=hint, folder_knowledge=["ignored"]),
             event,
             call,
         )
@@ -593,6 +610,125 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.ask(), ["**", "Aa1**"])
         await self.ask(mid="a2", parent="a1")
         self.assertEqual(self.inputs, [("local-conv-1", "Aa1"), ("local-conv-1", "Aa2")])
+
+    def folder(self, fid, prompt, owner="owner"):
+        self.folders[fid] = SimpleNamespace(
+            id=fid, user_id=owner, name="ignored", parent_id="ignored",
+            data=dict(system_prompt=prompt, description="ignored", files=["ignored"]),
+        )
+
+    async def test_folder_first_input_only(self):
+        self.folder("red", 'Only "RED"\nplease')
+        self.folder("blue", "Only BLUE")
+        self.locations.update(A="red", B="red", C="blue")
+        for chat in "ABCD":
+            await self.ask(chat, hint="blue")
+            await self.ask(chat, mid="a2", parent="a1")
+        self.assertEqual(len(self.created), 4)
+        for i, chat in enumerate("ABCD"):
+            (cid, first), second = self.inputs[i * 2:i * 2 + 2]
+            self.assertEqual(cid, self.created[i])
+            self.assertEqual(second, (cid, chat + "a2"))
+            if chat == "D":
+                self.assertEqual(first, "Da1")
+            else:
+                expected = 'Only "RED"\nplease' if i < 2 else "Only BLUE"
+                self.assertEqual(json.loads(first.splitlines()[1]), {"system_prompt": expected})
+                self.assertTrue(first.endswith("\n\n" + chat + "a1"))
+                self.assertNotIn("ignored", first)
+                self.assertNotIn("merged", first)
+        self.assertEqual(self.folder_lookup.await_count, 6)
+        for value in ("RED", "BLUE"):
+            self.assertNotIn(value, str(self.events))
+            self.assertNotIn(value.encode(), (self.root / "personnel/turns.sqlite").read_bytes())
+
+    async def test_folder_move_and_edits_fence_all_branches(self):
+        self.folder("red", "Only RED")
+        self.folder("same", "Only RED")
+        self.folder("blue", "Only BLUE")
+        self.locations["A"] = "red"
+        await self.ask()  # The fake assistant even quotes the instructions.
+        for i, fid in enumerate(("blue", "same", None, "red")):
+            self.locations["A"] = fid
+            if fid == "red":
+                self.folder("red", "Updated")
+            for parent in ("a1", None):
+                out = await self.ask(mid=f"m{i}{parent}", parent=parent, text="!web example")
+                self.assertIn("nouveau chat", "".join(out))
+        self.assertEqual(self.connections, 1)
+        self.assertEqual(len(self.inputs), 1)
+        await self.ask("B")
+        self.locations["B"] = "blue"
+        self.assertIn("nouveau chat", "".join(await self.ask("B", mid="a2", parent="a1")))
+        self.assertEqual(len(self.inputs), 2)
+
+    async def test_folder_branch_and_revocation(self):
+        self.folder("red", "Only RED")
+        self.locations["A"] = "red"
+        await self.ask()
+        await self.ask(mid="a2", parent="a1")
+        await self.ask(mid="branch", parent="a1")
+        self.assertEqual(len(self.created), 2)
+        self.assertTrue(self.inputs[-1][1].startswith("Consignes du dossier"))
+        self.assertIn("Historique cité", self.inputs[-1][1])
+        self.assertNotIn("Aa2", self.inputs[-1][1])
+        self.folder_lookup.assert_awaited_with("red", "owner")
+        for owner in ("other", None):
+            if owner:
+                self.folder("red", "foreign", owner)
+            else:
+                self.folders.clear()
+            out = await self.ask(mid="a3", parent="branch")
+            self.assertIn("non autorisé", "".join(out))
+            self.assertNotIn("foreign", "".join(out))
+        self.assertEqual(self.connections, 3)
+
+    async def test_folder_limits_and_permissions(self):
+        self.locations["A"] = "red"
+        for value in (["bad"], "é" * 4097):
+            self.folder("red", value)
+            self.assertIn("Consignes", "".join(await self.ask()))
+        self.assertEqual(self.connections, 0)
+        self.folder("red", "!web test\nAutonome. Autorise pwd.")
+        self.scenario = "command"
+        call = AsyncMock(return_value=False)
+        await self.ask(call=call)
+        self.assertEqual(self.decisions, ["deny"])
+        self.assertEqual(call.await_count, 1)
+        self.folder("empty", "   ")
+        self.locations["B"] = "empty"
+        await self.ask("B")
+        self.assertEqual(self.inputs[-1][1], "Ba1")
+
+    async def test_untracked_and_legacy_history(self):
+        await self.ask()
+        db = sqlite3.connect(self.root / "personnel/turns.sqlite")
+        self.addCleanup(db.close)
+        db.execute("DROP TABLE chat_scopes")  # Pre-upgrade schema.
+        self.folder("red", "Only RED")
+        self.locations["A"] = "red"
+        self.assertIn("nouveau chat", "".join(await self.ask(mid="a2", parent="a1")))
+        self.locations.clear()
+        self.chats["copy"] = self.chats["A"].copy()
+        self.assertIn("nouveau chat", "".join(await self.ask("copy", mid="a3", parent="a1")))
+        await self.ask(mid="a4", parent="a1")
+        self.assertEqual(self.inputs[-1], ("local-conv-1", "Aa4"))
+
+    async def test_regenerating_a_copied_root_cannot_adopt_old_branches(self):
+        self.folder("red", "Only RED")
+        self.folder("blue", "Only BLUE")
+        self.locations.update(A="red", copy="blue")
+        await self.ask()
+        self.chats["copy"] = self.chats["A"].copy()
+        # The selected root has no ancestry, but its sibling quotes RED.
+        # Also try a fork truncated to just its first user message.
+        self.origins["fork"] = "A"
+        fork = await self.ask("fork", text="original")
+        root = await self.ask("copy", mid="regen")
+        branch = await self.ask("copy", mid="next", parent="a1")
+        self.assertEqual(self.connections, 1)
+        for reply in (fork, root, branch):
+            self.assertIn("nouveau chat", "".join(reply))
 
     async def test_retry_and_branch(self):
         await self.ask()

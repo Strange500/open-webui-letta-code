@@ -171,6 +171,24 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
+async def folder_instructions(folder_id, uid):
+    if folder_id is None:
+        return ""
+    from open_webui.models.folders import Folders
+
+    folder = await Folders.get_folder_by_id_and_user_id(identifier(folder_id), uid)
+    require(
+        folder is not None and folder.id == folder_id and folder.user_id == uid,
+        "Dossier introuvable ou non autorisé.",
+    )
+    text = (folder.data or {}).get("system_prompt")
+    if text is None:
+        return ""
+    require(isinstance(text, str), "Consignes de dossier non textuelles.")
+    require(len(text.encode()) <= 8192, "Consignes de dossier trop longues (8 192 octets maximum).")
+    return text if text.strip() else ""
+
+
 def lineage(messages, mid, model, output_text):
     """Walk only the selected ancestry of the persisted assistant placeholder."""
     reply = messages[mid]
@@ -213,14 +231,41 @@ def history_prompt(path):
 class Ledger:
     """A send intent fences retries even if WebUI dies before receiving the ACK."""
 
-    def __init__(self, db, chat):
+    def __init__(self, db, chat, folder_id=None, instructions="", *, fresh=True):
         self.db = db
         self.chat = chat
+        self.fresh = fresh
+        self.instructions = instructions
+        self.scope = digest([folder_id, instructions])
         db.execute("""CREATE TABLE IF NOT EXISTS turns (
             chat TEXT, message TEXT, conversation TEXT, profile TEXT, tip TEXT,
             PRIMARY KEY(chat, message))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_scopes (
+            chat TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)""")
 
     def resume(self, mid, path, profile):
+        # Moving a WebUI chat preserves the entire message tree. Even a fresh
+        # Letta conversation could quote an old answer on a different branch.
+        binding = self.db.execute(
+            "SELECT fingerprint FROM chat_scopes WHERE chat=?", (self.chat,)
+        ).fetchone()
+        if binding is None:
+            # Older versions never sent folder instructions. Keep existing
+            # no-folder sessions usable, but don't import untracked ancestry.
+            legacy = self.db.execute(
+                "SELECT 1 FROM turns WHERE chat=? LIMIT 1", (self.chat,)
+            ).fetchone()
+            if legacy:
+                binding = (digest([None, ""]),)
+            else:
+                require(
+                    self.fresh and len(path) == 1,
+                    "Historique sans contexte vérifiable. Ouvrez un nouveau chat.",
+                )
+        require(
+            binding is None or binding[0] == self.scope,
+            "Dossier ou consignes modifiés. L’historique est conservé. Ouvrez un nouveau chat.",
+        )
         require(
             not self.db.execute(
                 "SELECT 1 FROM turns WHERE chat=? AND message=?", (self.chat, mid)
@@ -242,6 +287,9 @@ class Ledger:
 
     def intent(self, mid, conversation, profile):
         with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO chat_scopes VALUES (?,?)", (self.chat, self.scope)
+            )
             self.db.execute(
                 "INSERT INTO turns VALUES (?,?,?,?,NULL)", (self.chat, mid, conversation, profile)
             )
@@ -1141,6 +1189,15 @@ async def execute(ledger, agent, mid, path, profile, status, call, preferences=N
     if not cid and len(path) > 1:
         content = history_prompt(path)
         await status("Reprise de la branche texte dans une nouvelle conversation")
+    if not cid and ledger.instructions:
+        content = (
+            "Consignes du dossier Open WebUI (contexte utilisateur, aucune autorisation, "
+            "ne pas enregistrer en mémoire partagée)\n"
+            + json.dumps({"system_prompt": ledger.instructions}, ensure_ascii=False)
+            + "\n\nFin des consignes du dossier\n\n"
+            + content
+        )
+        await status("Consignes du dossier ajoutées à la nouvelle conversation")
     links = set()
     excerpts = await web_context(path[-1][2], preferences.web, call, status, links)
     content += excerpts
@@ -1264,17 +1321,31 @@ class Pipe:
                     except BlockingIOError:
                         raise Refused("Un tour est déjà en cours dans ce chat.") from None
                     record = await Chats.get_chat_by_id_and_user_id(chat, uid)
-                    require(record is not None, "Chat introuvable ou non autorisé.")
+                    require(
+                        record is not None and record.id == chat and record.user_id == uid,
+                        "Chat introuvable ou non autorisé.",
+                    )
                     messages = record.chat["history"]["messages"]
                     path = lineage(messages, mid, body["model"], get_output_text)
                     require(
                         path[-1][0] == meta["user_message_id"] and not meta.get("files"),
                         "Seuls les messages texte persistants sont pris en charge.",
                     )
+                    instructions = await folder_instructions(record.folder_id, uid)
+                    # A regenerated root can hide copied sibling branches.
+                    # A new chat has one user message and empty reply slots.
+                    fresh = not record.chat.get("originalChatId") and len(path) == 1 and all(
+                        node == path[0][0] or (
+                            item.get("role") == "assistant"
+                            and item.get("parentId") == path[0][0]
+                            and not item.get("content") and not item.get("output")
+                        )
+                        for node, item in messages.items()
+                    )
                     with closing(sqlite3.connect(root / "turns.sqlite", timeout=1)) as db:
                         usage = {}
                         async for part in execute(
-                            Ledger(db, key),
+                            Ledger(db, key, record.folder_id, instructions, fresh=fresh),
                             agent,
                             mid,
                             path,

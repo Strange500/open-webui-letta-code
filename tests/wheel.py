@@ -73,6 +73,11 @@ async def run(home, payload):
     shutil.copy(Path(__file__).resolve().parents[1] / worker, agents / worker)
     os.environ["PERSONNEL_RESEARCH"] = "1"
     paths = {k: [] for k in pipe.PROFILES}
+    folders = {
+        "default": ("red", "Only RED"),
+        "gpt-6-luna-low": ("red", "Only RED"),
+        "gpt-6.1-sol-medium": ("blue", "Only BLUE"),
+    }
     for iteration in range(3):
         if iteration == 2:
             # Replace only the deterministic provider in a private copy. Keep the
@@ -200,12 +205,14 @@ async def run(home, payload):
             for profile, path in paths.items():
                 with closing(sqlite3.connect(home / "test.db")) as db:
                     mid = f"a{iteration}"
-                    path.append((f"u{iteration}", "user", "ping"))
+                    folder, prompt = folders.get(profile, (None, ""))
+                    path.append((f"u{iteration}", "user", f"ping-{iteration}"))
                     output = "".join(
                         [
                             part
                             async for part in pipe.execute(
-                                pipe.Ledger(db, profile), agent, mid, path, profile, status, None
+                                pipe.Ledger(db, profile, folder, prompt),
+                                agent, mid, path, profile, status, None
                             )
                         ]
                     )
@@ -214,6 +221,28 @@ async def run(home, payload):
                         "SELECT conversation FROM turns WHERE chat=? AND message=?", (profile, mid)
                     ).fetchone()[0]
                     async with pipe.aiohttp.ClientSession() as session:
+                        async with await pipe.connect(session) as ws:
+                            page, _ = await pipe.request(
+                                ws, "conversation_messages_list", conversation_id=cid,
+                                query={"order": "asc", "limit": 20},
+                            )
+                        users = [
+                            pipe.assistant_text(m) for m in page["messages"]
+                            if m["message_type"] == "user_message"
+                        ]
+                        assert len(users) == iteration + 1
+                        # The listener adds its own device reminder to each input.
+                        # Count markers before removing that prefix for comparisons.
+                        assert sum(u.count('"system_prompt"') for u in users) == int(bool(prompt))
+                        users = [u.rpartition("</system-reminder>")[2] for u in users]
+                        if prompt:
+                            assert json.loads(users[0].splitlines()[1]) == {"system_prompt": prompt}
+                            assert users[0].endswith("\n\nping-0")
+                        else:
+                            assert users[0] == "ping-0"
+                        if iteration:
+                            assert users[1] == "ping-1"
+                            print(profile, "folder" if prompt else "plain", "then plain after restart: OK")
                         assert (
                             await pipe.recover(
                                 session,
