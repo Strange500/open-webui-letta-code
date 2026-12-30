@@ -489,8 +489,6 @@ async def confirm(call, tool, description):
                         "title": f"Letta · {tool}",
                         "message": (f"Lecture publique sur api.github.com · {description}. Autoriser une fois ?"
                                     if tool == GITHUB else
-                                    f"{description}Tester une fois hors ligne et conserver le diff ?"
-                                    if tool == DEV else
                                     f"{description}. Autoriser une fois ? Arguments masqués. En cas de doute, refusez."),
                     },
                 }
@@ -527,18 +525,10 @@ class Permissions:
             request.get("subtype") != "can_use_tool"
             or not isinstance(tool, str)
             or tool not in TOOLS
+            or (self.dev and tool not in (DEV, GITHUB))
             or not isinstance(args, dict)
         ):
             return "Demande non prise en charge"
-        if tool == DEV:
-            tid = request.get("tool_call_id")
-            if (not self.dev or self.edit is not None or not isinstance(tid, str) or not tid
-                    or not valid_edit(args, self.dev)):
-                return "Correctif indisponible ou invalide"
-            self.edit = (tid, args.copy())
-            return {"behavior": "allow"}
-        if self.dev and tool != GITHUB:
-            return "Seuls TestPatch et la lecture GitHub sont permis dans ce tour"
         if tool in (SEARCH, FETCH, GITHUB):
             # Grant dispatch only. The actual outbound query needs an interactive
             # approval in Turn.external, even in Autonome mode.
@@ -553,6 +543,14 @@ class Permissions:
             elif set(args) != {field} or not isinstance(args[field], str):
                 return "Recherche refusée"
             self.search_calls[tid] = (tool, args.copy())
+            return {"behavior": "allow"}
+        if tool == DEV:
+            tid = request.get("tool_call_id")
+            if (not self.dev or self.edit is not None or not isinstance(tid, str) or not tid.strip()
+                    or tid in self.search_calls or not valid_edit(args, self.dev)):
+                return "Correctif indisponible ou invalide"
+            self.edit = (tid, args.copy())
+            self.search_calls[tid] = (DEV, args.copy())  # reserve across external tools
             return {"behavior": "allow"}
         if automatic(tool, args, self.preferences.preset):
             return {"behavior": "allow"}
@@ -827,12 +825,25 @@ def valid_edit(args, dev):
 
 async def test_patch(args, call, status):
     revision = os.environ["PERSONNEL_DEV_REVISION"]
-    # Show all three fields before opening the socket, including whitespace.
-    # WebUI renders Markdown. Single-line JSON cannot close this code fence.
-    proposal = f"Code public uniquement · {revision}\n\n~~~json\n{json.dumps(args)}\n~~~\n\n"
-    refusal = await confirm(call, DEV, proposal)
-    if refusal:
-        raise Refused(refusal)
+    # Saved chats queue tool confirmations by interaction ID. Their argument
+    # slot renders literal text, even when the edit contains Markdown or HTML.
+    proposal = dict(revision=revision, **args)
+    try:
+        async with asyncio.timeout(60) as deadline:
+            approved = await call({
+                "type": "confirmation",
+                "data": {
+                    "tool_call": {
+                        "name": "TestPatch · code public · tester une fois et conserver le diff",
+                        "arguments": proposal.copy(),
+                    },
+                    "timeout_ms": 60000,
+                },
+            })
+    except Exception:
+        raise Refused("Confirmation du correctif indisponible.") from None
+    require(approved is True and not deadline.expired() and asyncio.get_running_loop().time() < deadline.when(),
+            "Correctif non autorisé.")
     await status("Test hors ligne · " + revision)
     try:
         async with asyncio.timeout(75):
@@ -840,7 +851,7 @@ async def test_patch(args, call, status):
                 os.environ["PERSONNEL_DEV_SOCKET"], limit=131072
             )
             try:
-                writer.write((json.dumps(dict(args, revision=revision)) + "\n").encode())
+                writer.write((json.dumps(proposal) + "\n").encode())
                 await writer.drain()
                 reply = json.loads(await reader.readline())
             finally:
@@ -1242,18 +1253,54 @@ class Turn:
         except Exception:
             raise Refused("Page indisponible ou illisible.") from None
 
+    async def external_patch(self, ws, event):
+        edit = self.permissions.edit
+        self.permissions.edit = ()  # consumed, including on refusal or mismatch
+        try:
+            require(self.permissions.dev and edit and isinstance(event.get("request_id"), str)
+                    and event["request_id"].strip() and edit == (event.get("tool_call_id"), event.get("input")),
+                    "Correctif non corrélé ou répété.")
+            text = await test_patch(edit[1], self.permissions.call, self.status)
+            result = {"content": [{"type": "text", "text": text}]}
+        except Refused as exc:
+            await self.status(str(exc))
+            result = {"is_error": True, "content": [{"type": "text", "text": str(exc)}]}
+        await ws.send_json({"type": "external_tool_call_response",
+                            "request_id": event["request_id"], "result": result})
+
     async def external(self, ws, event):
+        if event.get("tool_name") == DEV:
+            return await self.external_patch(ws, event)
         tid = event.get("tool_call_id")
         tool = event.get("tool_name")
         try:
-            if tool == DEV:
-                edit = self.permissions.edit
-                self.permissions.edit = ()  # consumed, including on refusal or mismatch
-                require(self.permissions.dev and edit and edit == (tid, event.get("input")),
-                        "Correctif non corrélé ou répété.")
-                text = await test_patch(edit[1], self.permissions.call, self.status)
+            require(self.permissions.search_enabled and tool in (SEARCH, FETCH, GITHUB) and
+                    isinstance(tid, str) and tid and tid not in self.search_ids,
+                    "Appel Web indisponible ou répété.")
+            self.search_ids.add(tid)
+            require(isinstance(event.get("input"), dict), "Requête mal formée")
+            args = event["input"]
+            require(self.permissions.search_calls.get(tid) == (tool, args), "Appel Web non corrélé.")
+            value = args.get("query" if tool == SEARCH else "url")
+            if tool == GITHUB:
+                prompt = "{repo} · {action} · {target} · page {page}".format(**args)
+                refusal = await confirm(self.permissions.call, GITHUB, prompt)
+                if refusal == "Refus utilisateur":
+                    raise Declined(refusal)
+                if refusal:
+                    raise Refused(refusal)
+                text = await github_read(args, self.status)
+            elif tool == FETCH:
+                text = await self.fetch(value)
             else:
-                text = await self.external_web(tool, tid, event)
+                # A reformulation can reuse words from this user request, never memory.
+                words = set(re.findall(r"\w+", self.user_text.casefold()))
+                if not (0 < len(value) <= 240 and value.isprintable() and
+                        (value in self.user_text or (re.fullmatch(r"[\w .-]+", value)
+                         and set(re.findall(r"\w+", value.casefold())) <= words))):
+                    value = ""
+                text = await search(value, self.permissions.call, self.status,
+                                    suggested=True, links=self.links)
             result = {"content": [{"type": "text", "text": text}]}
         except Refused as exc:
             if isinstance(exc, Declined):
@@ -1262,36 +1309,6 @@ class Turn:
             result = {"is_error": True, "content": [{"type": "text", "text": str(exc)}]}
         await ws.send_json({"type": "external_tool_call_response",
                             "request_id": event["request_id"], "result": result})
-
-    async def external_web(self, tool, tid, event):
-        require(self.permissions.search_enabled and tool in (SEARCH, FETCH, GITHUB) and
-                isinstance(tid, str) and tid and tid not in self.search_ids,
-                "Appel Web indisponible ou répété.")
-        self.search_ids.add(tid)
-        require(isinstance(event.get("input"), dict), "Requête mal formée")
-        args = event["input"]
-        require(self.permissions.search_calls.get(tid) == (tool, args), "Appel Web non corrélé.")
-        value = args.get("query" if tool == SEARCH else "url")
-        if tool == GITHUB:
-            prompt = "{repo} · {action} · {target} · page {page}".format(**args)
-            refusal = await confirm(self.permissions.call, GITHUB, prompt)
-            if refusal == "Refus utilisateur":
-                raise Declined(refusal)
-            if refusal:
-                raise Refused(refusal)
-            text = await github_read(args, self.status)
-        elif tool == FETCH:
-            text = await self.fetch(value)
-        else:
-            # A reformulation can reuse words from this user request, never memory.
-            words = set(re.findall(r"\w+", self.user_text.casefold()))
-            if not (0 < len(value) <= 240 and value.isprintable() and
-                    (value in self.user_text or (re.fullmatch(r"[\w .-]+", value)
-                     and set(re.findall(r"\w+", value.casefold())) <= words))):
-                value = ""
-            text = await search(value, self.permissions.call, self.status,
-                                suggested=True, links=self.links)
-        return text
 
     async def snapshot(self, children):
         for child in children:
