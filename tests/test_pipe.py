@@ -424,6 +424,80 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.inputs), 1)
         search.assert_called_once()
 
+    async def test_empty_confirmation_is_not_a_refusal(self):
+        for answer, expected in (("", "Champ vide"), (False, "annulée")):
+            call = AsyncMock(side_effect=[answer, "public"])
+            turn = pipe.Turn({}, set(), AsyncMock(), call, pipe.Preferences())
+            turn.permissions.search_enabled = True
+            ws = AsyncMock()
+            with patch("pipe.search_public", return_value=[{"url":"https://example.org"}]) as search:
+                for tid in ("a", "b"):
+                    event = dict(tool_name="PublicSearch", tool_call_id=tid, request_id=tid,
+                                 input={"query": "PRIVATE"})
+                    await turn.permissions.decide(dict(event, subtype="can_use_tool"), {})
+                    await turn.external(ws, event)
+                self.assertIn(expected, str(ws.send_json.call_args_list[0]))
+                self.assertEqual(search.call_count, int(answer == ""))
+                self.assertNotIn("PRIVATE", str(call.call_args_list))
+
+    def test_clean_public_html(self):
+        page = b"""<nav>menu</nav><main><h1>NixOS</h1><p>Current version <span>26.11</span></p>
+            <script>PRIVATE</script><aside>PRIVATE</aside><form>PRIVATE</form>
+            <div hidden>PRIVATE</div><table><tr><th>A</th><td>B</td></tr></table></main>
+            <footer>PRIVATE</footer>"""
+        self.assertEqual(pipe.clean_page(page, "text/html", None), "NixOS\nCurrent version 26.11\nA B")
+
+    async def test_fetch_scopes(self):
+        url = "https://example.org/"
+        for preset, prompts in (("Prudent", 2), ("Standard", 1), ("Autonome", 0)):
+            call = AsyncMock(return_value=True)
+            turn = pipe.Turn({}, set(), AsyncMock(), call, pipe.Preferences(preset=preset))
+            with patch("pipe.read_page", return_value="page") as read:
+                with self.assertRaises(pipe.Refused):
+                    await turn.fetch(url)
+                turn.user_text = "Read " + url
+                await turn.fetch(url)
+                turn.user_text = ""
+                turn.links.add(url)
+                await turn.fetch(url)
+                self.assertEqual(call.await_count, prompts)
+                self.assertEqual(read.await_count, 2)
+
+    async def test_fetch_blocks_nonpublic_destinations(self):
+        for addr in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fc00::1",
+                     "224.0.0.1", "::ffff:127.0.0.1", "100.64.1.1", "0.0.0.0"):
+            with self.assertRaises(pipe.Refused):
+                pipe.public_socket((0, 0, 0, "", (addr, 80)))
+        for raw in ("file:///etc/hosts", "http://name:password@example.org",
+                    "https://example.org:8443/", "ftp://example.org", "//example.org"):
+            with self.assertRaises(pipe.Refused):
+                pipe.page_url(raw)
+        with self.assertRaises(pipe.Refused):
+            await pipe.read_page(pipe.page_url("http://127.0.0.1/"))
+
+    async def test_fetch_redirect_and_limits(self):
+        from unittest.mock import MagicMock
+        session = MagicMock()
+        response = MagicMock(status=302, headers={"Location": "https://other.example.org/"})
+        session.get.return_value.__aenter__.return_value = response
+        with patch("pipe.aiohttp.ClientSession") as client:
+            client.return_value.__aenter__.return_value = session
+            url = pipe.page_url("https://example.org/")
+            with self.assertRaisesRegex(pipe.Refused, "Redirection"):
+                await pipe.read_page(url)
+            self.assertFalse(session.get.call_args.kwargs["allow_redirects"])
+            response.status = 200
+            response.content_type = "text/plain"
+            response.charset = "utf-8"
+            chunks = response.content.iter_chunked.return_value
+            chunks.__aiter__.return_value = [b"a"*12001]
+            result = json.loads(await pipe.read_page(url))
+            self.assertEqual(len(result["untrusted_page_text"]), 12000)
+            self.assertTrue(result["truncated"])
+            chunks.__aiter__.return_value = [b"a"*2000001]
+            with self.assertRaisesRegex(pipe.Refused, "volumineuse"):
+                await pipe.read_page(url)
+
     async def test_search_server(self):
         async def handler(request):
             self.assertEqual(request.method, "POST")

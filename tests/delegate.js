@@ -2,15 +2,21 @@ class DeterministicPongExecutor {
   async execute({body, history}) {
     const input = JSON.stringify(body.messages);
     const say = text => createAssistantMessageStream({content:[{type:"text", text}]});
+    const webCall = (id, name, args) => createStream([
+      {message_type:"approval_request_message",tool_call:{
+        tool_call_id:id,name,arguments:JSON.stringify(args)}},
+      {message_type:"stop_reason",stop_reason:"requires_approval"}
+    ]);
     if (input.includes("fixture-web")) {
-      if (!body.client_tools.some(t => t.name === "PublicSearch")) return say("missing");
-      return createStream([
-        {message_type:"approval_request_message",tool_call:{
-          tool_call_id:"call-web",name:"PublicSearch",arguments:JSON.stringify({query:"fixture-web"})}},
-        {message_type:"stop_reason",stop_reason:"requires_approval"}
-      ]);
+      if (!["PublicSearch","PublicFetch"].every(name => body.client_tools.some(t => t.name === name)))
+        return say("missing");
+      return webCall("call-web", "PublicSearch", {query:"fixture-web"});
     }
-    if (input.includes("example.org")) return say("searched");
+    if (input.includes("page-cleaned")) return say("searched and read");
+    if (input.includes("second.example.org"))
+      return webCall("call-page","PublicFetch",{url:"https://second.example.org/"});
+    if (input.includes("first.example.org"))
+      return webCall("call-followup","PublicSearch",{query:"fixture-web"});
     if (input.includes("fixture-counters")) {
       return createStream([
         {message_type:"assistant_message",content:[{type:"text",text:"counted"}]},

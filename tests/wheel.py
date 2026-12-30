@@ -1,7 +1,7 @@
 """Integration with the verified Letta 0.34.12 wheel payload on Linux x86_64."""
 
 import asyncio
-from unittest.mock import patch
+from unittest.mock import call, patch
 import json
 import os
 from pathlib import Path
@@ -141,13 +141,17 @@ async def run(home, payload):
                         assert event["type"] == "input"
                         return "public test"
 
-                    with patch("pipe.search_public", return_value=[{"url":"https://example.org"}]) as mock:
+                    responses = [[{"url": f"https://{host}.example.org/"}] for host in ("first", "second")]
+                    with patch("pipe.search_public", side_effect=responses) as mock, patch(
+                        "pipe.read_page", return_value="page-cleaned"
+                    ) as fetch:
                         result = [part async for part in pipe.execute(
                             pipe.Ledger(db, "web"), agent, "turn",
                             [("u", "user", "fixture-web")], "default", status, approve
                         )]
-                        mock.assert_called_once_with("public test")
-                        assert result == ["searched"], result
+                        assert mock.call_args_list == [call("public test"), call("public test")]
+                        fetch.assert_awaited_once_with(pipe.page_url("https://second.example.org/"))
+                        assert result == ["searched and read"], result
                     counts = {}
                     output = [part async for part in pipe.execute(
                         pipe.Ledger(db, "counts"), agent, "turn",
