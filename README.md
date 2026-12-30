@@ -47,14 +47,19 @@ Set **Agents simultanés par chat** to 0 (default) to leave concurrency to Perso
 
 - The final status shows parent tokens and the last reported context size when available. Streaming responses include a native WebUI usage frame. Parent counters accumulate once per distinct finished turn, including synthesis. Worker duration and tokens appear separately in status history. Cache and reasoning counters are breakdowns. Token counts cannot predict subscription consumption.
 - Enable **Afficher le quota ChatGPT** to read the local OAuth provider's primary and secondary usage windows after successful responses. Expand status history to see percentages and UTC resets. Letta handles authentication and caching. The optional lookup times out after three seconds. The provider may omit these values.
-- Enable **Recherche DuckDuckGo avec !web** and start a saved message with the following example. The Pipe asks on every search, in every preset. Only the first line after the marker (up to 240 printable characters) goes to DuckDuckGo via WebUI's DDGS integration. Keep it public. The full request and up to five untrusted snippets with URLs go to Letta and its configured model. This does not open result pages or grant network tools to children. Review sources and decline unexpected tool requests. Regenerating a search requires fresh confirmation.
+### Public searches
+
+**Recherche Web et !web** defaults to on. Existing saved overrides still win. Every actual search requires fresh interactive consent, including in Autonome mode. Turn it off to remove PublicSearch from future parent turns. The quota option remains independent and off by default.
+
+* Ask normally and the parent can call the scoped Letta external tool PublicSearch. WebUI prompts for editable public text. Only a literal substring of the latest user message can prefill the field. Otherwise type the public query yourself. Cancellation, missing UI and timeout prevent dispatch. The tool is not inherited by restricted children.
+* Force a single search with the example below. Only the first line after the marker (1–240 printable characters) goes to search after confirmation. No second search tool is offered on that turn. A failed explicit search stops before Letta. Regeneration requires fresh consent.
 
 ```text
 !web NixOS release notes
 Compare the first three sources and cite their links.
 ```
 
-Search requires the full WebUI installation with ddgs. Failures and refusals stop before starting a Letta turn. Web search and quota lookup default to off. The local 0.34.12 worker test observes only SendAgentMessage even though its CLI tool list includes two web tools.
+By default the standalone Pipe uses the full WebUI DDGS integration. To use self-hosted SearXNG set PERSONNEL_SEARXNG_PORT in WebUI's service environment. It uses loopback HTTP POST /search with JSON enabled and no redirects or automatic fallback. Match the instance to the engines disclosed in the confirmation (DuckDuckGo, Brave, Bing, Yahoo). Those engines receive the approved query and may throttle or block it. Keep query logging disabled. The model receives up to five untrusted snippets with links, not downloaded pages. Check sources and decline unexpected actions. Letta's separate built-in web tools remain unavailable in the tested local worker.
 
 ## How a turn works
 
