@@ -27,6 +27,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         (root / "letta-token").write_text("test-only")
         self.chats = {}
         self.locations = {}
+        self.origins = {}
         self.folders = {}
         self.inputs = []
         self.updates = []
@@ -44,7 +45,8 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             if uid == "owner" and chat in self.chats:
                 return SimpleNamespace(
                     id=chat, user_id=uid, folder_id=self.locations.get(chat),
-                    chat={"history": {"messages": self.chats[chat]}},
+                    chat={"history": {"messages": self.chats[chat]},
+                          "originalChatId": self.origins.get(chat)},
                 )
 
         self.folder_lookup = AsyncMock(side_effect=lambda fid, uid: self.folders.get(fid))
@@ -711,6 +713,22 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertIn("nouveau chat", "".join(await self.ask("copy", mid="a3", parent="a1")))
         await self.ask(mid="a4", parent="a1")
         self.assertEqual(self.inputs[-1], ("local-conv-1", "Aa4"))
+
+    async def test_regenerating_a_copied_root_cannot_adopt_old_branches(self):
+        self.folder("red", "Only RED")
+        self.folder("blue", "Only BLUE")
+        self.locations.update(A="red", copy="blue")
+        await self.ask()
+        self.chats["copy"] = self.chats["A"].copy()
+        # The selected root has no ancestry, but its sibling quotes RED.
+        # Also try a fork truncated to just its first user message.
+        self.origins["fork"] = "A"
+        fork = await self.ask("fork", text="original")
+        root = await self.ask("copy", mid="regen")
+        branch = await self.ask("copy", mid="next", parent="a1")
+        self.assertEqual(self.connections, 1)
+        for reply in (fork, root, branch):
+            self.assertIn("nouveau chat", "".join(reply))
 
     async def test_retry_and_branch(self):
         await self.ask()

@@ -231,9 +231,10 @@ def history_prompt(path):
 class Ledger:
     """A send intent fences retries even if WebUI dies before receiving the ACK."""
 
-    def __init__(self, db, chat, folder_id=None, instructions=""):
+    def __init__(self, db, chat, folder_id=None, instructions="", *, fresh=True):
         self.db = db
         self.chat = chat
+        self.fresh = fresh
         self.instructions = instructions
         self.scope = digest([folder_id, instructions])
         db.execute("""CREATE TABLE IF NOT EXISTS turns (
@@ -257,7 +258,10 @@ class Ledger:
             if legacy:
                 binding = (digest([None, ""]),)
             else:
-                require(len(path) == 1, "Historique sans contexte vérifiable. Ouvrez un nouveau chat.")
+                require(
+                    self.fresh and len(path) == 1,
+                    "Historique sans contexte vérifiable. Ouvrez un nouveau chat.",
+                )
         require(
             binding is None or binding[0] == self.scope,
             "Dossier ou consignes modifiés. L’historique est conservé. Ouvrez un nouveau chat.",
@@ -1328,10 +1332,20 @@ class Pipe:
                         "Seuls les messages texte persistants sont pris en charge.",
                     )
                     instructions = await folder_instructions(record.folder_id, uid)
+                    # A regenerated root can hide copied sibling branches.
+                    # A new chat has one user message and empty reply slots.
+                    fresh = not record.chat.get("originalChatId") and len(path) == 1 and all(
+                        node == path[0][0] or (
+                            item.get("role") == "assistant"
+                            and item.get("parentId") == path[0][0]
+                            and not item.get("content") and not item.get("output")
+                        )
+                        for node, item in messages.items()
+                    )
                     with closing(sqlite3.connect(root / "turns.sqlite", timeout=1)) as db:
                         usage = {}
                         async for part in execute(
-                            Ledger(db, key, record.folder_id, instructions),
+                            Ledger(db, key, record.folder_id, instructions, fresh=fresh),
                             agent,
                             mid,
                             path,
