@@ -157,6 +157,20 @@ async def run(home, payload):
                         assert mock.call_args_list == [call("public test"), call("public test")]
                         fetch.assert_awaited_once_with(pipe.page_url("https://second.example.org/"))
                         assert result == ["searched and read"], result
+                    async def consent(event):
+                        assert event["type"] == "confirmation"
+                        assert "main:demo.py" in event["data"]["message"]
+                        return True
+
+                    with patch.dict(os.environ, PERSONNEL_GITHUB_REPOS="example/project"), patch(
+                        "pipe.github_data", return_value={"text": "verified-blob", "sha": "a"*40}
+                    ) as read:
+                        result = [part async for part in pipe.execute(
+                            pipe.Ledger(db, "github"), agent, "turn",
+                            [("u", "user", "fixture-github")], "default", track, consent
+                        )]
+                        read.assert_awaited_once()
+                        assert result == ["read file"], result
                     counts = {}
                     output = [part async for part in pipe.execute(
                         pipe.Ledger(db, "counts"), agent, "turn",
