@@ -379,7 +379,7 @@ class Preferences(BaseModel):
     statistics: bool = Field(default=True, title="Afficher les compteurs Letta")
     quota: bool = Field(
         default=False, title="Afficher le quota ChatGPT",
-        description="Demander les fenêtres de consommation à Letta via le compte OAuth local.",
+        description="Afficher les fenêtres communiquées par Letta ou indiquer où consulter le quota ChatGPT.",
     )
     web: bool = Field(
         default=True, title="Recherche Web et !web",
@@ -596,11 +596,13 @@ def quota_label(data):
     return "Quota ChatGPT · " + " / ".join(labels) if labels else "Quota ChatGPT indisponible · aucune fenêtre communiquée"
 
 
+CHATGPT_USAGE_PAGE = "https://chatgpt.com/settings/usage"
+
 QUOTA_ERRORS = {
     "not_connected": "profil OAuth local non reconnu",
     "refresh_failed": "échec du renouvellement OAuth",
-    "unauthorized": "authentification refusée",
-    "forbidden": "accès aux statistiques refusé",
+    "unauthorized": f"lecture refusée (401) · consulter {CHATGPT_USAGE_PAGE}",
+    "forbidden": f"accès aux statistiques refusé (403) · consulter {CHATGPT_USAGE_PAGE}",
     "rate_limited": "consultations trop fréquentes",
     "network_error": "échec de la requête distante",
     "bad_response": "réponse non reconnue",
@@ -610,6 +612,9 @@ QUOTA_ERRORS = {
 
 
 async def show_quota(ws, status):
+    if os.getenv("PERSONNEL_QUOTA_MODE") == "dashboard":
+        await status(f"Quota ChatGPT · consultation manuelle · {CHATGPT_USAGE_PAGE}")
+        return
     # Correlate independently of normal commands so failure codes survive.
     # Never include error.message, summary, credits or account metadata.
     label = "Quota ChatGPT indisponible"
