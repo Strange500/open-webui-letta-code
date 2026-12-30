@@ -4,7 +4,7 @@ A server-side manifold Pipe for a **single-owner** installation with a persisten
 
 ## Nix package
 
-Run `nix build` to install the two Python sources and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp and Pydantic 2. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
+Run `nix build` to install the two Python sources and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp, yarl, lxml and Pydantic 2. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
 
 Use `inputs.open-webui-letta-code.url = "github:Strange500/open-webui-letta-code";` and `inputs.open-webui-letta-code.inputs.nixpkgs.follows = "nixpkgs";` in a consuming flake. Reference `inputs.open-webui-letta-code.packages.${system}.default` for the package. Update just this input with `nix flake update open-webui-letta-code`. The flake exposes x86_64-linux and aarch64-linux outputs. CI exercises x86_64-linux, including the upstream Linux x86_64 wheel.
 
@@ -49,17 +49,23 @@ Set **Agents simultanés par chat** to 0 (default) to leave concurrency to Perso
 - Enable **Afficher le quota ChatGPT** to read the local OAuth provider's primary and secondary usage windows after successful responses. Expand status history to see percentages and UTC resets. Letta handles authentication and caching. The optional lookup times out after three seconds. The provider may omit these values.
 ### Public searches
 
-**Recherche Web et !web** defaults to on. Existing saved overrides still win. Every actual search requires fresh interactive consent, including in Autonome mode. Turn it off to remove PublicSearch from future parent turns. The quota option remains independent and off by default.
+**Recherche Web et !web** defaults to on. Existing saved overrides still win. Every actual search requires fresh interactive consent, including in Autonome mode. Turn it off to remove PublicSearch and PublicFetch from future parent turns. The quota option remains independent and off by default.
 
-* Ask normally and the parent can call the scoped Letta external tool PublicSearch. WebUI prompts for editable public text. Only a literal substring of the latest user message can prefill the field. Otherwise type the public query yourself. Cancellation, missing UI and timeout prevent dispatch. The tool is not inherited by restricted children.
-* Force a single search with the example below. Only the first line after the marker (1–240 printable characters) goes to search after confirmation. No second search tool is offered on that turn. A failed explicit search stops before Letta. Regeneration requires fresh consent.
+* Ask normally and the parent can call the scoped Letta external tool PublicSearch. WebUI prompts for editable public text. The field can reuse a phrase or rearrange words from the latest user message. Otherwise type the public query yourself. Cancellation, missing UI and timeout prevent dispatch. The tool is not inherited by restricted children.
+* Force an initial search with the example below. Only the first line after the marker (1–240 printable characters) goes to search after confirmation. The parent can follow up using PublicSearch or PublicFetch. A failed explicit search stops before Letta. Regeneration requires fresh consent.
 
 ```text
 !web NixOS release notes
 Compare the first three sources and cite their links.
 ```
 
-By default the standalone Pipe uses the full WebUI DDGS integration. To use self-hosted SearXNG set PERSONNEL_SEARXNG_PORT in WebUI's service environment. It uses loopback HTTP POST /search with JSON enabled and no redirects or automatic fallback. Match the instance to the engines disclosed in the confirmation (DuckDuckGo, Brave, Bing, Yahoo). Those engines receive the approved query and may throttle or block it. Keep query logging disabled. The model receives up to five untrusted snippets with links, not downloaded pages. Check sources and decline unexpected actions. Letta's separate built-in web tools remain unavailable in the tested local worker.
+By default the standalone Pipe uses the full WebUI DDGS integration. To use self-hosted SearXNG set PERSONNEL_SEARXNG_PORT in WebUI's service environment. It uses loopback HTTP POST /search with JSON enabled and no redirects or automatic fallback. Match the instance to the engines disclosed in the confirmation (DuckDuckGo, Brave, Bing, Yahoo). Those engines receive the approved query and may throttle or block it. Keep query logging disabled. The model receives up to five untrusted snippets with links per search. Check sources and decline unexpected actions. Letta's separate built-in web tools remain unavailable in the tested local worker.
+
+### Reading sources with PublicFetch
+
+The parent can read exact URLs in results from the current turn or standalone URLs in the current user message. It cannot invent new destinations. Prudent always asks. Standard reads returned results automatically and asks before reading a link supplied only by the user. Autonome reads both automatically. Sites receive a GET from WebUI. Disable the Web valve to withhold both external tools. An explicit cancellation stops further external Web calls for this response. Empty fields, missing UI and engine errors do not count as user refusals.
+
+The HTTP client checks numeric destinations at socket creation, accepts only public HTTP/HTTPS on default ports, uses no cookies or environment proxies and follows at most three same-host redirects without HTTPS downgrade. It accepts uncompressed HTML or plain text up to 2 MB. lxml removes common navigation, scripts and forms. The returned JSON includes the source URL, up to 12,000 characters and a truncation flag. No JavaScript, PDFs, authenticated pages or browser rendering. Text is untrusted, may include misleading instructions and is visible to Letta and its configured model. These controls apply only to the Pipe tools, not a separately approved shell.
 
 ## How a turn works
 
