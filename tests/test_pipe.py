@@ -419,10 +419,63 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("x"*501, self.inputs[0][1])
         self.assertNotIn("PRIVATE", str(self.events) + str(approve.call_args))
         await self.ask("B", text="!web test", valves=prefs, call=AsyncMock(return_value=False))
-        await self.ask("C", text="!web test", call=approve)
+        await self.ask("C", text="!web test", valves=pipe.Preferences(web=False), call=approve)
         await self.ask("D", text="!web " + "x"*241, valves=prefs, call=approve)
         self.assertEqual(len(self.inputs), 1)
         search.assert_called_once()
+
+    async def test_search_server(self):
+        async def handler(request):
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(dict(await request.post()), {"q": "public", "format": "json"})
+            return web.json_response({"results": [
+                {"url": "file:///PRIVATE"}, {"url": "https://example.org", "content": "x"*600}
+            ], "unresponsive_engines": [["ddg", "PRIVATE"]]})
+
+        app = web.Application()
+        app.router.add_post("/search", handler)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.enterContext(patch.dict(os.environ, PERSONNEL_SEARXNG_PORT=str(server.port)))
+        await self.ask(text="!web public", call=AsyncMock(return_value=True))
+        self.assertIn("https://example.org", self.inputs[0][1])
+        self.assertNotIn("PRIVATE", str(self.inputs))
+        self.assertNotIn("x"*501, str(self.inputs))
+
+    async def test_external_search_requires_a_matching_call_and_user_text(self):
+        for enabled, answer in ((True, False), (True, True), (True, "edited"), (False, "edited")):
+            call = AsyncMock(return_value=answer)
+            turn = pipe.Turn({}, set(), AsyncMock(), call, pipe.Preferences(web=enabled))
+            turn.permissions.search_enabled = enabled
+            ws = AsyncMock()
+            event = dict(tool_name="PublicSearch", tool_call_id="t", request_id="r",
+                         input={"query": "PRIVATE"})
+            await turn.permissions.decide(dict(event, subtype="can_use_tool"), {})
+            with patch("pipe.search_public", return_value=[{}]) as search:
+                await turn.external(ws, event)
+                await turn.external(ws, event)
+                if enabled and answer == "edited":
+                    search.assert_called_once_with("edited")
+                else:
+                    search.assert_not_called()
+                self.assertNotIn("PRIVATE", str(call.call_args))
+                self.assertTrue(ws.send_json.call_args.args[0]["result"]["is_error"])
+
+    async def test_local_search_error_has_no_external_fallback(self):
+        self.enterContext(patch.dict(os.environ, PERSONNEL_SEARXNG_PORT="8877"))
+        with patch("pipe.search_public") as ddg:
+            for i, (exc, label) in enumerate((
+                (TimeoutError("PRIVATE"), "Délai"),
+                (pipe.aiohttp.ClientConnectionError("PRIVATE"), "Connexion"),
+                (ValueError("PRIVATE"), "invalide"),
+            )):
+                with patch("pipe.local_results", side_effect=exc):
+                    out = await self.ask(str(i), text="!web public", call=AsyncMock(return_value=True))
+                    self.assertIn(label, str(out))
+                    self.assertNotIn("PRIVATE", str(out) + str(self.events))
+            ddg.assert_not_called()
+        self.assertEqual(self.inputs, [])
 
     async def test_search_failure_is_private(self):
         with patch("pipe.search_public", side_effect=ValueError("PRIVATE")):

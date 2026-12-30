@@ -1,6 +1,7 @@
 """Integration with the verified Letta 0.34.12 wheel payload on Linux x86_64."""
 
 import asyncio
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -136,6 +137,17 @@ async def run(home, payload):
                     return False
 
                 with closing(sqlite3.connect(home / "test.db")) as db:
+                    async def approve(event):
+                        assert event["type"] == "input"
+                        return "public test"
+
+                    with patch("pipe.search_public", return_value=[{"url":"https://example.org"}]) as mock:
+                        result = [part async for part in pipe.execute(
+                            pipe.Ledger(db, "web"), agent, "turn",
+                            [("u", "user", "fixture-web")], "default", status, approve
+                        )]
+                        mock.assert_called_once_with("public test")
+                        assert result == ["searched"], result
                     counts = {}
                     output = [part async for part in pipe.execute(
                         pipe.Ledger(db, "counts"), agent, "turn",

@@ -2,6 +2,15 @@ class DeterministicPongExecutor {
   async execute({body, history}) {
     const input = JSON.stringify(body.messages);
     const say = text => createAssistantMessageStream({content:[{type:"text", text}]});
+    if (input.includes("fixture-web")) {
+      if (!body.client_tools.some(t => t.name === "PublicSearch")) return say("missing");
+      return createStream([
+        {message_type:"approval_request_message",tool_call:{
+          tool_call_id:"call-web",name:"PublicSearch",arguments:JSON.stringify({query:"fixture-web"})}},
+        {message_type:"stop_reason",stop_reason:"requires_approval"}
+      ]);
+    }
+    if (input.includes("example.org")) return say("searched");
     if (input.includes("fixture-counters")) {
       return createStream([
         {message_type:"assistant_message",content:[{type:"text",text:"counted"}]},
