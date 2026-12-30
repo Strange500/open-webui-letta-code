@@ -301,13 +301,17 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         )
                         await emit("update_subagent_state", subagents=children)
                     await text("Lancé")
-                    await emit("turn_finished", turn_id="parent", stop_reason="end_turn")
+                    await emit("turn_finished", turn_id="parent", stop_reason="end_turn",
+                               usage=None if self.scenario == "late" else dict(total_tokens=25, context_tokens=25))
+                    await emit("stream_delta", subagent_id="one",
+                               delta=dict(message_type="usage_statistics", total_tokens=901))
                     await emit(
                         "stream_delta",
                         subagent_id="one",
                         delta=dict(message_type="assistant_message", content="PRIVATE"),
                     )
                     for child in children:
+                        child["total_tokens"] = 901
                         child["status"] = "error" if self.scenario == "failure" else "completed"
                         if self.scenario != "late":
                             await emit("update_subagent_state", subagents=children)
@@ -326,6 +330,14 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 else:
                     await text("**")
                     await text(user["content"] + "**")
+                if self.scenario == "cache":
+                    await emit("stream_delta", delta=dict(
+                        message_type="usage_statistics", prompt_tokens=4712, completion_tokens=5,
+                        cached_input_tokens=16384, cache_write_tokens=128, reasoning_tokens=3,
+                        context_tokens=21229, total_tokens=21229))
+                    await emit("turn_finished", turn_id="final", stop_reason="end_turn",
+                               usage=dict(total_tokens=21229, cached_input_tokens=0))
+                    continue
                 if self.scenario in ("usage", "delta_only"):
                     for n in (10, 30):
                         await emit("stream_delta", delta=dict(message_type="usage_statistics",
@@ -403,6 +415,46 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.scenario = "delta_only"
         parts = [p async for p in self.stream(streaming=True)]
         self.assertEqual(parts[-1]["usage"], dict(total_tokens=40, context_tokens=30, cached_input_tokens=4))
+
+    async def test_webui_cache_inclusive_input(self):
+        self.scenario = "cache"
+        parts = [p async for p in self.stream(streaming=True)]
+        usage = parts[-1]["usage"]
+        self.assertEqual(usage["prompt_tokens"], 4712)
+        self.assertEqual(usage["input_tokens"], 21224)
+        self.assertEqual(usage["total_tokens"], usage["input_tokens"] + usage["completion_tokens"])
+        self.assertEqual(usage["reasoning_tokens"], 3)
+        self.assertIn("cache lu 16 384", " ".join(self.events))
+        self.assertIn("hors cache 4 712", " ".join(self.events))
+
+    def test_usage_absent_zero_inclusive_and_partial(self):
+        usage = dict(prompt_tokens=100, completion_tokens=5, total_tokens=105)
+        self.assertNotIn("cache", pipe.usage_labels(usage)[0])
+        usage.update(cached_input_tokens=0, cache_write_tokens=0, reasoning_tokens=0)
+        self.assertEqual(pipe.usage_labels(usage)[0].count("0 ou inconnu"), 3)
+        usage.update(cached_input_tokens=50)
+        self.assertEqual(pipe.webui_usage(usage), usage)  # cache already included
+        usage.update(total_tokens=130)
+        partial = pipe.webui_usage(usage)
+        self.assertTrue(partial["incomplete"])
+        self.assertNotIn("prompt_tokens", partial)
+        self.assertEqual(partial["total_tokens"], 130)
+        self.assertEqual(usage["prompt_tokens"], 100)
+        del usage["total_tokens"]
+        self.assertNotIn("input_tokens", pipe.webui_usage(usage))
+
+    async def test_synthesis_excludes_children(self):
+        self.scenario = "agents"
+        parts = [p async for p in self.stream(streaming=True)]
+        self.assertEqual(parts[-1]["usage"], dict(total_tokens=65, context_tokens=65))
+        self.assertIn("initial 25 · synthèse (1) 40", str(self.events))
+        self.assertIn("901 tokens", str(self.events))
+        self.assertIn("parent 65 tokens", self.events[-1])
+        self.events.clear()
+        parts = [p async for p in self.stream(chat="B", streaming=True,
+                                              valves=pipe.Preferences(statistics=False))]
+        self.assertEqual(parts, ["Lancé", "\n\nSynthèse"])
+        self.assertNotIn("tokens", str(self.events).lower())
 
     async def test_dashboard_quota_never_requests_usage(self):
         self.enterContext(patch.dict(os.environ, PERSONNEL_QUOTA_MODE="dashboard"))
@@ -762,6 +814,8 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.scenario = "late"
         self.assertEqual(await self.ask(), ["Lancé", "\n\nSynthèse"])
         self.assertIn("terminé", " ".join(self.events))
+        self.assertIn("compteurs parent partiels", self.events[-1])
+        self.assertNotIn("parent 40 tokens", self.events[-1])
 
     async def test_child_error(self):
         self.scenario = "failure"
