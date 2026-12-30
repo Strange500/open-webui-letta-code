@@ -135,7 +135,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(cid, self.created)
                 rt = dict(agent_id=m["agent_id"], conversation_id=cid)
                 await emit(
-                    "update_device_status", device_status={"current_permission_mode": self.mode}
+                    "update_device_status", device_status={"current_permission_mode": self.mode, "current_working_directory": "/data"}
                 )
                 await emit("update_loop_status", loop_status={"status": "WAITING_ON_INPUT"})
                 await emit("update_queue", queue=[])
@@ -258,7 +258,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         request_id="perm-command",
                         request=dict(
                             subtype="can_use_tool",
-                            tool_name="exec_command",
+                            tool_name="exec_command", tool_call_id="command",
                             input=dict(cmd="pwd", description="PRIVATE"),
                         ),
                     )
@@ -268,7 +268,10 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         "control_request",
                         request_id="perm-1",
                         request=dict(
-                            subtype="can_use_tool", tool_name="Bash", input={"command": "PRIVATE"}
+                            subtype="can_use_tool", tool_name="Bash", tool_call_id="1",
+                            input={"command": "git status --short", "description": "PRIVATE"},
+                            permission_suggestions=[{"id": "always", "text": "PRIVATE"}],
+                            diffs=[{"reason": "PRIVATE"}],
                         ),
                     )
                     continue
@@ -846,6 +849,10 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         call = AsyncMock(return_value=True)
         await self.ask(call=call)
         self.assertNotIn("PRIVATE", str(call.call_args))
+        event = call.await_args.args[0]
+        self.assertEqual(event["type"], "confirmation")
+        self.assertEqual(event["data"]["tool_call"]["arguments"],
+                         {"Commande": "git status --short", "Dossier": "/data"})
         await self.ask("B", call=AsyncMock(return_value={"error": "disconnected"}))
         self.assertEqual(self.decisions, ["allow", "deny"])
 
@@ -961,8 +968,15 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     )
                     | extra,
                 )
-                self.assertEqual(await policy.decide(req, {}), "Refus utilisateur")
+                result = await policy.decide(req, {}, message="PRIVATE")
+                if extra:
+                    self.assertIn("Droits inconnus", result)
+                    call.assert_not_awaited()
+                    continue
+                self.assertEqual(result, "Refus utilisateur")
                 call.assert_awaited_once()
+                self.assertIn("unrestricted", str(call.call_args))
+                self.assertIn("sous-délégation", str(call.call_args))
                 self.assertNotIn("PRIVATE", str(call.call_args))
 
     async def test_approval_errors(self):
@@ -975,7 +989,8 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             policy = pipe.Permissions(pipe.Preferences(), call, AsyncMock())
             for tool, label in [("exec_command", reason), ("PRIVATE", "non prise en charge")]:
                 result = await policy.decide(
-                    dict(subtype="can_use_tool", tool_name=tool, input={"cmd": "PRIVATE"}), {}
+                    dict(subtype="can_use_tool", tool_name=tool, tool_call_id="one",
+                         input={"cmd": "pwd", "description": "PRIVATE"}), {}, cwd="/data"
                 )
                 self.assertIn(label, result)
                 self.assertNotIn("PRIVATE", result)
@@ -1034,6 +1049,189 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             os.environ["PERSONNEL_NATIVE"] = "0"
             await register.register()
             self.assertFalse(state.is_active)
+
+
+class Approvals(unittest.IsolatedAsyncioTestCase):
+    path = "/data/workspace/demo.md"
+    message = "Consigne\nAvant\nAprès\nCalculer 17 fois 23"
+    worker = dict(subagent_type="general-purpose", model="gpt-6-luna-low",
+                  prompt="Calculer 17 fois 23", description="PRIVATE")
+
+    def setUp(self):
+        self.call = AsyncMock(return_value=True)
+        self.status = AsyncMock()
+        self.policy = pipe.Permissions(pipe.Preferences(preset="Prudent", parallel=1),
+                                       self.call, self.status)
+        self.ws = AsyncMock()
+
+    def event(self, tool, args, tid="a"):
+        return dict(
+            type="control_request", request_id="perm-" + tid,
+            runtime=dict(agent_id="a", conversation_id="c"),
+            request=dict(subtype="can_use_tool", tool_name=tool, tool_call_id=tid, input=args,
+                         diffs=[dict(reason="PRIVATE")],
+                         permission_suggestions=[dict(id="always", text="PRIVATE")]),
+        )
+
+    async def respond(self, event):
+        await self.policy.respond(self.ws, event, {}, message=self.message, cwd="/data")
+        response = self.ws.send_json.await_args.args[0]
+        self.assertEqual(response["payload"]["kind"], "approval_response")
+        return response["payload"]["decision"]
+
+    async def test_native_previews(self):
+        cases = [
+            ("Bash", dict(command="rm " + self.path, description="Lire seulement", timeout=700),
+             ["Supprimer", self.path, "700"]),
+            ("exec_command", dict(cmd="git status --short", workdir="/data/workspace",
+                                  login=False, tty=True, shell="/bin/bash", yield_time_ms=500),
+             ["git status --short", "/data/workspace", "500", "/bin/bash", "non", "oui"]),
+            ("Read", dict(file_path=self.path, limit=12), [self.path, "Lire", "12"]),
+            ("Edit", dict(file_path=self.path, old_string="Avant", new_string="Après", replace_all=True),
+             [self.path, "Toutes", "ligne 2", "ligne 3"]),
+            ("Write", dict(file_path=self.path, content="Avant\nAprès\n"),
+             [self.path, "écraser", "lignes 2 à 3", "saut final"]),
+            ("ApplyPatch", dict(input=f"*** Begin Patch\n*** Delete File: {self.path}\n*** End Patch"),
+             [self.path, "Supprimer"]),
+            ("apply_patch", dict(input=f"*** Begin Patch\n*** Add File: {self.path}\n+Après\n*** End Patch"),
+             [self.path, "écraser", "ligne 3"]),
+            ("apply_patch", dict(input=f"*** Begin Patch\n*** Update File: {self.path}\n@@\n-Avant\n+Après\n*** End Patch"),
+             [self.path, "ligne 2", "ligne 3"]),
+            ("Agent", self.worker, ["unrestricted", "sans autre accord", "Shell", "écriture",
+                                    "réseau", "sous-délégation", "ligne 4", "gpt-6-luna-low"]),
+        ]
+        for i, (tool, args, expected) in enumerate(cases):
+            with self.subTest(tool=tool):
+                self.assertEqual(await self.respond(self.event(tool, args, str(i))), {"behavior": "allow"})
+                event = self.call.await_args.args[0]
+                self.assertEqual(event["type"], "confirmation")
+                self.assertEqual(set(event["data"]), {"tool_call", "timeout_ms"})
+                native = event["data"]["tool_call"]
+                self.assertEqual(set(native), {"name", "arguments"})
+                self.assertLessEqual(len(json.dumps(native["arguments"], ensure_ascii=False)), 384)
+                for label in [tool, "une fois", *expected]:
+                    self.assertIn(label, str(native))
+        for hidden in ["PRIVATE", "Lire seulement", "Avant", "Après", "Calculer"]:
+            self.assertNotIn(hidden, str(self.call.await_args_list) + str(self.status.await_args_list))
+
+    async def test_no_blind_or_partial_approval(self):
+        for i, (tool, args) in enumerate([
+            ("Bash", {"command": cmd, "description": "Tout est vérifié"})
+            for cmd in ("pwd && date", "pwd\nrm " + self.path, "echo PRIVATE",
+                        "curl https://example.invalid/login?code=PRIVATE", "cat /run/letta-token",
+                        "cat /data/.letta/memfs/PRIVATE", "cat /data/workspace/cookie.txt",
+                        "pwd" + " " * 150 + "PRIVATE", "ls\u202e", "[ok](https://example.invalid)")
+        ] + [
+            ("exec_command", dict(cmd="pwd", shell="/tmp/PRIVATE")),
+            ("exec_command", dict(cmd="pwd", workdir="/data/workspace/../PRIVATE")),
+            ("exec_command", dict(cmd="pwd", tty="false")),
+            ("exec_command", dict(cmd="pwd", env={"PRIVATE": "demo"})),
+            ("Write", dict(file_path="/data/workspace/.env", content="Après")),
+            ("Write", dict(file_path=self.path, content="Après\nPRIVATE")),
+            ("Edit", dict(file_path=self.path, old_string="Avant", new_string="Après", replace_all=1)),
+            ("Read", dict(file_path="/data/workspace/PRIVATE.md")),
+            ("apply_patch", dict(input=f"*** Begin Patch\n*** Add File: {self.path}\n+Après\n"
+                                       " *** Delete File: /data/workspace/other.md\n*** End Patch")),
+            ("ApplyPatch", dict(input=f"*** Begin Patch\n*** Update File: {self.path}\n"
+                                      "*** Move to: /tmp/PRIVATE\n-Avant\n+Après\n*** End Patch")),
+            ("Agent", self.worker | dict(prompt="Calculer 17 fois 23\nPRIVATE")),
+            ("Agent", self.worker | dict(conversation_id="PRIVATE")),
+            ("Task", self.worker | dict(mcp={})),
+        ]):
+            self.assertEqual((await self.respond(self.event(tool, args, str(i))))["behavior"], "deny")
+        self.call.assert_not_awaited()
+        trace = str(self.status.await_args_list) + str(self.ws.send_json.await_args_list)
+        for marker in ("PRIVATE", "letta-token", "example.invalid", "cookie", "memfs"):
+            self.assertNotIn(marker, trace)
+
+    async def test_parallel_replies_are_one_shot(self):
+        pending = {key: asyncio.get_running_loop().create_future() for key in ("pwd", "date -u")}
+
+        async def answer(event):
+            return await pending[event["data"]["tool_call"]["arguments"]["Commande"]]
+
+        self.call.side_effect = answer
+        a = self.event("Bash", dict(command="pwd"))
+        b = self.event("exec_command", dict(cmd="date -u"), "b")
+        first = asyncio.create_task(self.respond(a))
+        second = asyncio.create_task(self.respond(b))
+        await asyncio.sleep(0)
+        self.assertEqual(self.call.await_count, 2)
+        pending["date -u"].set_result(True)
+        self.assertEqual(await second, {"behavior": "allow"})
+        pending["pwd"].set_result(False)
+        self.assertEqual((await first)["behavior"], "deny")
+        self.assertEqual([x.args[0]["payload"]["request_id"] for x in self.ws.send_json.await_args_list],
+                         ["perm-b", "perm-a"])
+        for event in (a, b, self.event("Bash", {"command": "ls"}, "b"),
+                      dict(a, request_id="perm-other")):
+            self.assertEqual((await self.respond(event))["behavior"], "deny")
+        self.assertEqual(self.call.await_count, 2)
+
+    async def test_changed_request_cannot_redirect_approval(self):
+        event = self.event("Bash", {"command": "pwd"})
+
+        async def change(_):
+            event["request"]["input"]["command"] = "date -u"
+            event["runtime"]["conversation_id"] = "another"
+            event["request_id"] = "perm-another"
+            return True
+
+        self.call.side_effect = change
+        self.assertEqual((await self.respond(event))["behavior"], "deny")
+        reply = self.ws.send_json.await_args.args[0]
+        self.assertEqual(reply["runtime"]["conversation_id"], "c")
+        self.assertEqual(reply["payload"]["request_id"], "perm-a")
+
+    async def test_expiry_and_ambiguous_replies(self):
+        async def late(_):
+            await asyncio.sleep(1)
+            return True
+
+        self.call.side_effect = late
+        with patch.object(pipe, "CONFIRM_SECONDS", 0.01):
+            denial = await self.respond(self.event("Bash", {"command": "pwd"}))
+        self.assertEqual(denial["behavior"], "deny")
+        self.assertIn("Délai", denial["message"])
+        self.call.side_effect = None
+        for i, result in enumerate([None, 1, "true", {"status": "cancelled"}, {"error": "PRIVATE"}]):
+            self.call.return_value = result
+            denial = await self.respond(self.event("Bash", {"command": "pwd"}, str(i)))
+            self.assertEqual(denial["behavior"], "deny")
+            self.assertNotIn("PRIVATE", str(denial))
+
+    async def test_research_permissions_and_pending_limit(self):
+        pending = asyncio.get_running_loop().create_future()
+
+        async def answer(_):
+            return await pending
+
+        self.call.side_effect = answer
+        with patch.dict(os.environ, PERSONNEL_RESEARCH="1"):
+            worker = self.worker | dict(subagent_type=pipe.WORKER)
+            first = asyncio.create_task(self.respond(self.event("Task", worker)))
+            await asyncio.sleep(0)
+            fields = self.call.await_args.args[0]["data"]["tool_call"]["arguments"]
+            self.assertIn("sans shell", fields["Droits"])
+            self.assertIn("unrestricted", fields["Mode"])
+            self.assertIn("Limite", (await self.respond(self.event("Agent", self.worker, "b")))["message"])
+            pending.set_result(False)
+            self.assertEqual((await first)["behavior"], "deny")
+            self.assertFalse(self.policy.reserved)
+
+    async def test_no_auth_links_or_sensitive_suggestions(self):
+        turn = pipe.Turn({}, set(), self.status, self.call, pipe.Preferences())
+        turn.permissions.search_enabled = True
+        turn.user_text = "https://example.invalid/authorize?code=PRIVATE Cookie PRIVATE"
+        with self.assertRaises(pipe.Refused):
+            await turn.fetch(turn.user_text.split()[0])
+        self.call.assert_not_awaited()
+        event = dict(tool_name=pipe.SEARCH, tool_call_id="query", request_id="r", input={"query": "PRIVATE"})
+        await turn.permissions.decide(dict(event, subtype="can_use_tool"), {})
+        self.call.return_value = False
+        await turn.external(self.ws, event)
+        self.assertEqual(self.call.await_args.args[0]["data"]["value"], "")
+        self.assertNotIn("PRIVATE", str(self.call.await_args_list))
 
 
 class GitHub(unittest.IsolatedAsyncioTestCase):
