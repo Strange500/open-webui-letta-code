@@ -207,6 +207,18 @@ async def run(home, payload):
                         assert mock.call_args_list == [call("public test"), call("public test")]
                         fetch.assert_awaited_once_with(pipe.page_url("https://second.example.org/"))
                         assert result == ["searched and read"], result
+                    with patch.dict(os.environ, PERSONNEL_DEV_FILES="demo.py",
+                                    PERSONNEL_DEV_SOCKET="/unused", PERSONNEL_DEV_REVISION="a"*40), patch(
+                        "pipe.test_patch", return_value="fixture-patch-result"
+                    ) as test_patch:
+                        result = [part async for part in pipe.execute(
+                            pipe.Ledger(db, "dev"), agent, "turn",
+                            [("u", "user", "!dev fixture-dev")], "default", track, approve,
+                            pipe.Preferences(web=False)
+                        )]
+                        test_patch.assert_awaited_once_with(dict(path="demo.py", old="x", new="y"), approve, track)
+                        assert result == ["tested offline"], result
+
                     async def consent(event):
                         assert event["type"] == "confirmation"
                         assert event["data"]["tool_call"]["arguments"]["Cible"] == "main:demo.py"
