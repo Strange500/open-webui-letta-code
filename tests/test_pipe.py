@@ -387,6 +387,19 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         parts = [p async for p in self.stream(streaming=True)]
         self.assertEqual(parts[-1]["usage"], dict(total_tokens=40, context_tokens=30, cached_input_tokens=4))
 
+    async def test_dashboard_quota_never_requests_usage(self):
+        self.enterContext(patch.dict(os.environ, PERSONNEL_QUOTA_MODE="dashboard"))
+        ws, status = AsyncMock(), AsyncMock()
+        await pipe.show_quota(ws, status)
+        self.assertEqual(ws.mock_calls, [])
+        status.assert_awaited_once()
+        self.assertIn("https://chatgpt.com/settings/usage", status.call_args.args[0])
+        self.assertNotIn("chatgpt.com", await self.ask("hello", valves=pipe.Preferences(quota=True)))
+        self.assertIn("consultation manuelle", str(self.events))
+        self.events.clear()
+        await self.ask("hello again", valves=pipe.Preferences(quota=False))
+        self.assertNotIn("Quota ChatGPT", str(self.events))
+
     async def test_quota_diagnostics(self):
         for code, expected in pipe.QUOTA_ERRORS.items():
             self.scenario = code
