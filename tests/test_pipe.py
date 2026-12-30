@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -1034,6 +1035,112 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             os.environ["PERSONNEL_NATIVE"] = "0"
             await register.register()
             self.assertFalse(state.is_active)
+
+
+class Development(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "personnel").mkdir()
+        self.socket = str(self.root / "worker")
+        self.rev = "a" * 40
+        self.enterContext(patch.dict(os.environ, DATA_DIR=str(self.root),
+                                     PERSONNEL_DEV_SOCKET=self.socket,
+                                     PERSONNEL_DEV_FILES="demo.py",
+                                     PERSONNEL_DEV_REVISION=self.rev))
+        self.args = dict(path="demo.py", old="x", new="y")
+        self.diff = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x\n+y\n"
+        self.reply = dict(task="b" * 32, revision=self.rev, status="failed", diff=self.diff)
+        self.received = []
+
+        async def worker(reader, writer):
+            self.received.append(json.loads(await reader.readline()))
+            writer.write(json.dumps(self.reply).encode() + b"\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        open_unix = asyncio.open_unix_connection
+
+        async def open_pair(path, *, limit):
+            self.assertEqual(path, self.socket)
+            client, server = socket.socketpair()
+            task = asyncio.create_task(worker(*(await open_unix(sock=server))))
+            self.addAsyncCleanup(asyncio.wait_for, task, 1)
+            return await open_unix(sock=client, limit=limit)
+
+        self.enterContext(patch("pipe.asyncio.open_unix_connection", side_effect=open_pair))
+
+    def test_explicit_turn_and_config(self):
+        for text in ("!developer", "example !dev", "read\n!dev"):
+            self.assertIsNone(pipe.dev_tool(text, True))
+        for key in ("PERSONNEL_DEV_FILES", "PERSONNEL_DEV_REVISION", "PERSONNEL_DEV_SOCKET"):
+            with patch.dict(os.environ, {key: ""}), self.assertRaises(pipe.Refused):
+                pipe.dev_tool("!dev", True)
+        with self.assertRaises(pipe.Refused):
+            pipe.dev_tool("!dev", None)
+
+    async def test_no_shell_arbitrary_targets_or_unconfirmed_call(self):
+        call = AsyncMock(return_value=False)
+        turn = pipe.Turn({}, set(), AsyncMock(), call, pipe.Preferences(preset="Autonome", web=False))
+        event = dict(tool_name="TestPatch", tool_call_id="t", request_id="r",
+                     subtype="can_use_tool", input=self.args)
+        decide = turn.permissions.decide
+        self.assertIsInstance(await decide(event, {}), str)
+        turn.permissions.dev = pipe.dev_tool("!dev fix", call)
+        self.assertIsInstance(await decide(dict(event, tool_name="Bash", input={"command": "pwd"}), {}), str)
+        for change in (dict(path="../demo.py"), dict(old=""), dict(new="x"), dict(new="x"*4097),
+                       dict(new="x\0"), dict(revision="main"), dict(command="git push")):
+            self.assertIsInstance(await decide(dict(event, input=self.args | change), {}), str)
+        event["input"] = dict(self.args, new="\n~~~\n![example](https://example.org)")
+        self.assertEqual(await decide(event, {}), {"behavior": "allow"})
+        await turn.external(AsyncMock(), event)
+        self.assertIsInstance(await decide(event, {}), str)
+        message = call.await_args.args[0]["data"]["message"]
+        self.assertIn("~~~json\n" + json.dumps(event["input"]) + "\n~~~", message)
+        self.assertEqual(self.received, [])
+
+    async def test_correlation_replay_and_persistence(self):
+        for mismatch in (True, False):
+            call = AsyncMock(return_value=True)
+            status = AsyncMock()
+            turn = pipe.Turn({}, set(), status, call, pipe.Preferences(web=False))
+            turn.permissions.dev = pipe.dev_tool("!dev", call)
+            event = dict(tool_name="TestPatch", tool_call_id="t", request_id="r", input=self.args)
+            await turn.permissions.decide(dict(event, subtype="can_use_tool"), {})
+            ws = AsyncMock()
+            if mismatch:
+                await turn.external(ws, dict(event, input=dict(self.args, new="changed")))
+            await turn.external(ws, event)
+            self.assertEqual(call.await_count, int(not mismatch))
+            if not mismatch:
+                result = ws.send_json.await_args.args[0]["result"]
+                self.assertEqual(json.loads(result["content"][0]["text"]), self.reply)
+            await turn.external(ws, event)
+            self.assertTrue(ws.send_json.await_args.args[0]["result"]["is_error"])
+            self.assertNotIn("diff --git", str(status.await_args_list))
+        self.assertEqual(self.received, [dict(self.args, revision=self.rev)])
+        artifact = self.root / "personnel/patches" / (self.rev + "-" + "b"*32 + ".diff")
+        self.assertEqual(artifact.read_text(), self.diff)
+        self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(artifact.parent.stat().st_mode & 0o777, 0o700)
+
+    async def test_malformed_reply_does_not_expose_output_or_overwrite(self):
+        call = AsyncMock(return_value=True)
+        status = AsyncMock()
+        original = self.reply
+        for change in (dict(task="../other"), dict(revision="c"*40), dict(stdout="PRIVATE"),
+                       dict(diff="PRIVATE"), dict(status="PRIVATE"), dict(diff=self.diff+"x"*16384)):
+            self.reply = original | change
+            with self.assertRaises(pipe.Refused) as exc:
+                await pipe.test_patch(self.args, call, status)
+            self.assertNotIn("PRIVATE", str(exc.exception) + str(status.await_args_list))
+        self.assertFalse((self.root / "personnel/patches").exists())
+        self.reply = original
+        await pipe.test_patch(self.args, call, status)
+        self.reply = original | dict(diff=self.diff+"another")
+        with self.assertRaises(pipe.Refused):
+            await pipe.test_patch(self.args, call, status)
+        self.assertEqual(next((self.root / "personnel/patches").iterdir()).read_text(), self.diff)
 
 
 class GitHub(unittest.IsolatedAsyncioTestCase):

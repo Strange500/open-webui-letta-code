@@ -171,6 +171,17 @@ async def run(home, payload):
                         )]
                         read.assert_awaited_once()
                         assert result == ["read file"], result
+                    with patch.dict(os.environ, PERSONNEL_DEV_FILES="demo.py",
+                                    PERSONNEL_DEV_SOCKET="/unused", PERSONNEL_DEV_REVISION="a"*40), patch(
+                        "pipe.test_patch", return_value="fixture-patch-result"
+                    ) as test_patch:
+                        result = [part async for part in pipe.execute(
+                            pipe.Ledger(db, "dev"), agent, "turn",
+                            [("u", "user", "!dev fixture-dev")], "default", track, consent,
+                            pipe.Preferences(web=False)
+                        )]
+                        test_patch.assert_awaited_once_with(dict(path="demo.py", old="x", new="y"), consent, track)
+                        assert result == ["tested offline"], result
                     counts = {}
                     output = [part async for part in pipe.execute(
                         pipe.Ledger(db, "counts"), agent, "turn",

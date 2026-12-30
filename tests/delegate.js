@@ -7,6 +7,11 @@ class DeterministicPongExecutor {
         tool_call_id:id,name,arguments:JSON.stringify(args)}},
       {message_type:"stop_reason",stop_reason:"requires_approval"}
     ]);
+    if (input.includes("fixture-patch-result")) return say("tested offline");
+    if (input.includes("fixture-dev")) {
+      if (!body.client_tools.some(t => t.name === "TestPatch")) return say("missing");
+      return webCall("call-dev", "TestPatch", {path:"demo.py", old:"x", new:"y"});
+    }
     if (input.includes("verified-blob")) return say("read file");
     if (input.includes("fixture-github")) {
       if (!body.client_tools.some(t => t.name === "GitHubRead")) return say("missing");
