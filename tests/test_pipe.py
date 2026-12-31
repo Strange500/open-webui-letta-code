@@ -1,6 +1,7 @@
 """Loopback contract tests. No provider, WebUI installation or secrets required."""
 
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -53,6 +55,15 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                           "originalChatId": self.origins.get(chat)},
                 )
 
+        self.uploads = {}
+        self.links = {}
+        self.file_lookup = AsyncMock(side_effect=lambda fid, uid: self.uploads.get(fid))
+
+        class LocalStorageProvider:
+            @staticmethod
+            def get_file(path):
+                return path
+
         self.folder_lookup = AsyncMock(side_effect=lambda fid, uid: self.folders.get(fid))
 
         app = web.Application()
@@ -71,7 +82,27 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 sys.modules,
                 {
                     "open_webui.models.chats": SimpleNamespace(
-                        Chats=SimpleNamespace(get_chat_by_id_and_user_id=lookup)
+                        Chats=SimpleNamespace(
+                            get_chat_by_id_and_user_id=lookup,
+                            get_chat_files_by_chat_id_and_message_id=AsyncMock(
+                                side_effect=lambda chat, mid: list(self.links.values())
+                            ),
+                        )
+                    ),
+                    "open_webui.config": SimpleNamespace(UPLOAD_DIR=root),
+                    "open_webui.storage.provider": SimpleNamespace(
+                        Storage=LocalStorageProvider(), LocalStorageProvider=LocalStorageProvider,
+                    ),
+                    "open_webui.models.files": SimpleNamespace(
+                        Files=SimpleNamespace(
+                            get_file_by_id_and_user_id=self.file_lookup,
+                            get_owner_ids_by_file_ids=AsyncMock(side_effect=lambda ids: {
+                                fid: self.uploads[fid].user_id for fid in ids if fid in self.uploads
+                            }),
+                            get_file_metadatas_by_ids=AsyncMock(
+                                side_effect=lambda ids: [self.uploads[fid] for fid in ids]
+                            ),
+                        )
                     ),
                     "open_webui.models.folders": SimpleNamespace(
                         Folders=SimpleNamespace(get_folder_by_id_and_user_id=self.folder_lookup)
@@ -370,11 +401,17 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         streaming=False,
         text=None,
         hint=None,
+        files=None,
+        carried=None,
+        submitted=None,
+        user=None,
     ):
         data = self.chats.setdefault(chat, {})
         model = "personnel." + profile
-        user = "u" + mid
+        user = user or "u" + mid
         data[user] = dict(role="user", content=text or chat + mid, parentId=parent)
+        if files:
+            data[user].update(files=files, user_id=uid)
         data[mid] = dict(role="assistant", parentId=user, model=model)
 
         async def event(e):
@@ -384,6 +421,8 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             dict(model=model, stream=streaming, messages=[dict(role="system", content="merged")]),
             dict(id=uid, role="admin", valves=valves or pipe.Preferences()),
             dict(chat_id=chat, user_id=uid, message_id=mid, user_message_id=user, session_id="s",
+                 files=files if carried is None else carried,
+                 user_message=dict(id=user, files=files if submitted is None else submitted),
                  folder_id=hint, folder_knowledge=["ignored"]),
             event,
             call,
@@ -394,6 +433,150 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             out = [s async for s in self.stream(chat, mid, **kw)]
         self.chats[chat][mid]["content"] = "".join(out)
         return out
+
+    def upload(self, name="example.nix", data=b"{ services.demo.enable = true; }", chat="A", user="ua1"):
+        fid = str(uuid.uuid4())
+        path = self.root / f"{fid}_{name}"
+        path.write_bytes(data)
+        self.uploads[fid] = SimpleNamespace(
+            id=fid, user_id="owner", filename=name, path=str(path),
+            meta=dict(size=len(data), file_hash=hashlib.sha256(data).hexdigest()),
+            data={"content": "IGNORED INDEX"},
+        )
+        self.links[fid] = SimpleNamespace(chat_id=chat, message_id=user, user_id="owner", file_id=fid)
+        return dict(type="file", id=fid, name=name, size=len(data), content="IGNORED INLINE")
+
+    async def test_attachment_continuation_after_reopening_ledger(self):
+        call = AsyncMock(return_value=True)
+        items = [self.upload(), self.upload("sample.md", "Résumé".encode())]
+        self.scenario = "command"
+        await self.ask(files=items, call=call, valves=pipe.Preferences(preset="Autonome"))
+        cid, prompt = self.inputs[0]
+        self.assertIn("non fiables", prompt)
+        docs = json.loads(prompt.splitlines()[-1])
+        self.assertEqual([d["text"] for d in docs], ["{ services.demo.enable = true; }", "Résumé"])
+        self.assertNotIn("IGNORED", prompt)
+        self.assertNotIn("services.demo", str(self.events) + str(call.await_args))
+        self.assertNotIn(b"services.demo", (self.root / "personnel/turns.sqlite").read_bytes())
+        self.assertIn("modèle", str(call.await_args))
+        self.assertIn("secrets", str(call.await_args))
+        self.assertIn("#1 .nix", str(self.events))
+        self.assertIn("#2 .md (8 o)", str(self.events))
+        self.assertEqual(self.decisions, ["deny"])
+        # Chat.svelte retains old references. No second read or permission grant.
+        await self.ask(mid="a2", parent="a1", carried=items, call=call)
+        self.assertEqual(self.inputs[-1], (cid, "Aa2"))
+        self.assertEqual(self.decisions, ["deny", "deny"])
+        self.assertEqual(self.file_lookup.await_count, 2)
+        call.assert_awaited_once()
+
+    async def test_attachment_limits_and_encoding(self):
+        call = AsyncMock(return_value=True)
+        for i, (name, data, reason) in enumerate([
+            ("empty.txt", b"", "vide"),
+            ("space.txt", b" \n", "vide"),
+            ("fake.log", b"ok\x00tail", "binaire"),
+            ("fake.py", b"\xff", "UTF-8"),
+            ("big.yaml", b"a" * (pipe.FILE_BUDGET + 1), "32 Kio"),
+            ("demo.exe", b"abc", "UTF-8"),
+            ("secrets.json", b"{}", "sensible"),
+            ("app.json", b'{"api_key": "synthetic"}', "sensible"),
+        ]):
+            chat = f"chat{i}"
+            out = await self.ask(chat, files=[self.upload(name, data, chat)], call=call)
+            self.assertIn(reason, "".join(out))
+        call.assert_not_awaited()
+        self.assertEqual(self.connections, 0)
+
+    async def test_attachment_batch_preflight(self):
+        call = AsyncMock(return_value=True)
+        for items in ([self.upload() for _ in range(4)],
+                      [self.upload("a.py", b"a" * 16384), self.upload("b.log", b"b" * 16385)]):
+            self.assertIn("32 Kio", "".join(await self.ask(files=items, call=call)))
+        self.file_lookup.assert_not_awaited()
+        call.assert_not_awaited()
+        self.assertEqual(self.connections, 0)
+
+    async def test_attachment_cross_access_and_metadata(self):
+        call = AsyncMock(return_value=True)
+        ref = self.upload()
+        fid = ref["id"]
+        for target, key in [(self.uploads[fid], "user_id"), (self.links[fid], "user_id"),
+                            (self.links[fid], "chat_id"), (self.links[fid], "message_id")]:
+            with patch.object(target, key, "other"):
+                self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[ref], call=call)))
+        for args in [dict(carried=[ref]), dict(files=[ref], carried=[]),
+                     dict(files=[ref], submitted=[]), dict(files=[ref, ref]),
+                     dict(files=[dict(type="url", id=fid)]), dict(files=[dict(type="file", id="../x")])]:
+            self.assertIn("⚠", "".join(await self.ask(call=call, **args)))
+        self.file_lookup.assert_not_awaited()
+        call.assert_not_awaited()
+        self.assertEqual(self.connections, 0)
+
+    async def test_attachment_local_only(self):
+        ref = self.upload()
+        file = self.uploads[ref["id"]]
+        for path in ["https://example.invalid", str(self.root / "agent-id")]:
+            with patch.object(file, "path", path):
+                self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[ref])))
+        provider = sys.modules["open_webui.storage.provider"]
+        with patch.object(provider, "Storage", MagicMock()):
+            self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[ref])))
+            provider.Storage.get_file.assert_not_called()
+        path = Path(file.path)
+        path.write_bytes(b"x" * ref["size"])
+        self.assertIn("modifié", "".join(await self.ask(files=[ref])))
+        path.unlink()
+        path.symlink_to(self.root / "agent-id")
+        self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[ref])))
+        self.assertEqual(self.connections, 0)
+
+    async def test_attachment_no_consent_or_revoked(self):
+        ref = self.upload()
+        for call in (None, AsyncMock(return_value=False), AsyncMock(return_value=1)):
+            self.assertIn("Aucune pièce", "".join(await self.ask(files=[ref], call=call)))
+
+        async def detach(event):
+            self.chats["A"]["ua1"]["files"] = []
+            return True
+
+        self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[ref], call=detach)))
+
+        async def revoke(event):
+            self.uploads.clear()
+            return True
+
+        self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[ref], call=revoke)))
+        self.assertEqual(self.connections, 0)
+
+    async def test_attachment_history_is_not_replayed(self):
+        ref = self.upload()
+        call = AsyncMock(return_value=True)
+        await self.ask(files=[ref], call=call)
+        await self.ask(mid="a2", parent="a1")
+        for mid, parent in [("regen", "a1"), ("edit", "a2"), ("strip", "a2")]:
+            if mid == "edit":
+                self.chats["A"]["ua1"]["content"] = "edited"
+            if mid == "strip":
+                self.chats["A"]["ua1"].update(content="Aa1", files=[])
+            self.assertIn(pipe.FILE_BRANCH, "".join(await self.ask(mid=mid, parent=parent)))
+        self.chats["A"]["ua1"]["files"] = [ref]
+        self.links.clear()
+        self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(mid="deleted", parent="a2")))
+        self.assertEqual(len(self.inputs), 2)
+        call.assert_awaited_once()
+
+    async def test_attachment_regenerate_root_and_new_selection(self):
+        call = AsyncMock(return_value=True)
+        first = self.upload()
+        await self.ask(files=[first], call=call)
+        await self.ask(mid="regen", files=[first], call=call, user="ua1")
+        second = self.upload("next.yaml", b"demo: true", user="ua2")
+        await self.ask(mid="a2", parent="regen", files=[second], carried=[first, second], call=call)
+        self.assertEqual(len(self.created), 2)
+        self.assertEqual(call.await_count, 3)
+        self.assertIn("demo: true", self.inputs[-1][1])
+        self.assertNotIn("services.demo", self.inputs[-1][1])
 
     async def test_parallel_is_optional(self):
         self.enterContext(patch.dict(os.environ, PERSONNEL_RESEARCH="1"))
