@@ -1,10 +1,13 @@
 """Loopback contract tests. No provider, WebUI installation or secrets required."""
 
 import asyncio
+import html
 import json
 import os
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1168,6 +1171,66 @@ class Approvals(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(label, str(native))
         for hidden in ["PRIVATE", "Lire seulement", "Avant", "Après", "Calculer"]:
             self.assertNotIn(hidden, str(self.call.await_args_list) + str(self.status.await_args_list))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome not installed")
+    async def test_narrow_tool_dialog(self):
+        # Offline layout fixture mirroring ConfirmDialog and Chat.svelte's
+        # tool_call slot in WebUI 0.14.1. No WebUI server or account involved.
+        path = "/data/workspace/" + ("w" * 21 + "/") * 3 + "document.txt"
+        for i, (tool, args) in enumerate([
+            ("Bash", dict(command="rm " + path)),
+            ("exec_command", dict(cmd="pwd")),
+            ("exec_command", dict(cmd="cat " + path, workdir="/data/workspace", tty=True,
+                                  shell="/bin/bash", max_output_tokens=9999)),
+            ("Edit", dict(file_path=path, old_string="Avant", new_string="Après", replace_all=True)),
+            ("Agent", self.worker),
+        ]):
+            self.assertEqual(await self.respond(self.event(tool, args, str(i))), {"behavior": "allow"})
+        with patch.dict(os.environ, PERSONNEL_DEV_REVISION="a" * 40):
+            self.call.return_value = False
+            with self.assertRaises(pipe.Refused):
+                await pipe.test_patch(dict(path="tests/test_pipe.py", old="Avant", new="Après"),
+                                      self.call, self.status, self.message)
+        self.assertEqual(self.call.await_count, 6)
+        markup = """<!doctype html><meta charset="utf-8"><style>
+            *{box-sizing:border-box}body,pre{margin:0}body{font:14px/20px sans-serif}
+            main{display:flex;justify-content:center;overflow:hidden}
+            article{margin:auto 8px;max-width:100%;width:32rem;overflow-y:auto;border:1px solid}
+            section{padding:20px;display:flex;flex-direction:column}header{margin-bottom:10px}
+            strong,pre{word-break:break-all}pre{margin-top:8px;max-height:16rem;overflow:auto;
+              white-space:pre-wrap;font:14px/20px monospace}
+            footer{display:flex;justify-content:space-between;gap:6px;margin-top:20px}
+            button{height:28px;width:100%;font-size:12px}
+        </style>"""
+        for width, height in [(320, 568), (375, 667)]:
+            for call in self.call.await_args_list:
+                data = call.args[0]["data"]["tool_call"]
+                fields = json.dumps(data["arguments"], ensure_ascii=False, indent=2)
+                markup += f"""<main style="width:{width}px;height:{height}px">
+                  <article style="max-height:{height}px"><section><header>Autorisations des outils</header>
+                  <div><strong>{html.escape(data['name'])}</strong><pre>{html.escape(fields)}</pre></div>
+                  <footer><button>Refuser</button><button>Autoriser</button></footer>
+                  </section></article></main>"""
+        markup += """<script>
+            for (const box of document.querySelectorAll('main')) {
+                const pre = box.querySelector('pre');
+                pre.scrollTop = pre.scrollHeight;
+                if ([box, box.querySelector('article'), pre].some(el => el.scrollWidth > el.clientWidth)
+                    || pre.scrollTop + pre.clientHeight < pre.scrollHeight - 1
+                    || box.querySelector('footer').getBoundingClientRect().bottom > box.getBoundingClientRect().bottom)
+                    throw Error('overflow');
+            }
+            document.body.dataset.layout = 'ok';
+        </script>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "dialog.html"
+            page.write_text(markup)
+            result = await asyncio.to_thread(
+                subprocess.run, ["google-chrome", "--headless", "--disable-background-networking",
+                                 "--no-first-run", f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
+                capture_output=True, timeout=30, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('data-layout="ok"', result.stdout)
 
     async def test_no_blind_or_partial_approval(self):
         for i, (tool, args) in enumerate([
