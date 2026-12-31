@@ -27,6 +27,9 @@
       contract = pkgs.runCommand "letta-websocket-tests" {} ''
         export PYTHONPATH=${bridge}/share/open-webui-letta-code
         ${python}/bin/python -B ${./tests/test_pipe.py} -v
+        # Exercise the offline broker separately. Never install it in WebUI.
+        cp ${./publication.py} "$TMPDIR/publication.py"
+        PYTHONPATH=$PYTHONPATH:$TMPDIR ${python}/bin/python -B ${./tests/test_publication.py} -v
         touch $out
       '';
     });

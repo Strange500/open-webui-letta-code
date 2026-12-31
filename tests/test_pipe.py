@@ -442,6 +442,16 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.chats[chat][mid]["content"] = "".join(out)
         return out
 
+    async def test_publication_command_disabled_before_letta(self):
+        call = AsyncMock(return_value=True)
+        for i, text in enumerate(("!pr", "  !pr pipe.py\nx\ny")):
+            result = await self.ask(chat=str(i), text=text, call=call,
+                                    valves=pipe.Preferences(preset="Autonome"))
+            self.assertIn("Publication désactivée", str(result))
+        await self.ask(chat="1", mid="a2", parent="a1", call=call)
+        self.assertEqual(self.connections, 0)
+        call.assert_not_awaited()
+
     def upload(self, name="example.nix", data=b"{ services.demo.enable = true; }", chat="A", user="ua1"):
         fid = str(uuid.uuid4())
         path = self.root / f"{fid}_{name}"

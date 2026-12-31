@@ -59,6 +59,69 @@ The host provides isolation. Set `PERSONNEL_DEV_SOCKET` to an absolute, access-c
 
 The WebUI status shows the artifact name. Inspect the authoritative file under `$DATA_DIR/personnel/patches/<revision>-<task>.diff` (private directory, mode 0600 files). Model replies can abbreviate or misquote it. Keep only the artifacts you need. Remove individual files by exact name as the service operator. Chat deletion does not purge these or backups. Disconnects and service failures can prevent receipt and storage. The worker must clean its own workspace independently.
 
+## Publication is disabled
+
+In a **new saved owner chat** with web reads enabled, send `!pr` alone. Expect
+“Publication désactivée” without a confirmation, model turn, worker job or
+GitHub request. Start a different chat afterwards. The command is local to
+WebUI. No Letta agent or child receives a publication tool. No preset, prompt,
+environment setting or uploaded file can enable writes. Existing `!dev`
+proposals and stored diffs do not authorize a PR.
+
+### Offline contract
+
+Run `PYTHONPATH=. python -B tests/test_publication.py -v` or the flake
+contract check. Only the test harness injects a broker. The broker module
+is excluded from the installed package and has no network client or
+credentials. The tests use synthetic public text, a worker socket pair, a
+temporary SQLite journal and a loopback HTTP GitHub double. No subscription,
+GitHub account or live workflow is involved.
+
+* The simulated command has three lines. The first is `!pr pipe.py`, followed
+  by one old and one new public literal. A host policy fixes the repository,
+  snapshot and file list. The public read list alone grants no writes.
+* Review the isolated TestPatch request first. A passing process is required
+  but cannot establish correctness. The second saved-chat dialog names the
+  repository, base SHA, new branch, file and line, exact replacement by
+  reference to the owner message, private diff file and SHA-256, test result,
+  draft PR text and CI impact. Inspect the complete artifact as described
+  above. Browser events can be logged, so this dialog contains no source text.
+  Its bound is 1,200 characters of compact JSON. Other approvals retain 384.
+* Only a fresh boolean approval within the existing deadline can proceed.
+  The Pipe rechecks owner, chat, folder, request and diff bytes. The simulated
+  broker independently matches a trusted single-use receipt and reconstructs
+  the new file from a fixed LF-terminated regular Python file. Ambiguous diffs
+  or different Git hunk formatting can be rejected. The digest covers the
+  whole request. It cannot authenticate a caller.
+* The contract uses [Git trees](https://docs.github.com/en/rest/git/trees),
+  a single-parent [commit](https://docs.github.com/en/rest/git/commits),
+  [ref creation](https://docs.github.com/en/rest/git/refs#create-a-reference)
+  under `personnel/` and a [draft PR](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+  to the reviewed main. No ref updates, force, deletion, merge, deployments,
+  protection changes or workflow writes. Creating a branch or draft PR can
+  still trigger CI. Review workflows and the secrets exposed to their jobs
+  before enabling any repository. Keep automatic deployment branches off limits.
+* A fresh run after interruption reconciles the deterministic branch and all
+  PR states against the journal. An existing matching open PR is returned.
+  Unknown or changed heads, closed PRs and ambiguous missing writes require
+  operator review. No automatic replay. On a real public PR use GitHubRead
+  `pr` then `ci` with its exact head SHA and inspect all pages. Failed or
+  incomplete checks never authorize another operation.
+
+### Host requirements before any activation
+
+The current worker only stages the pinned connector and returns a disposable
+task result to WebUI. It lacks a separate authenticated receipt channel and
+an isolated snapshot of the infrastructure repository. The simulator stands
+in for these missing components. A reviewed host integration would need an
+independent service outside WebUI, Letta and test sandboxes, a private durable
+journal, authenticated one-use approval delivery and separate repository
+policies (at most two). No write credential may enter those runtimes, the
+Nix store or a checkout. Require current main and matching branch heads.
+GitHub's ref and PR creation endpoints are separate and cannot atomically
+lock the base and head. Recheck both and reconcile any uncertainty manually.
+Until those prerequisites are met, keep the production broker absent.
+
 ## Permission presets
 
 Open chat controls → Valves → Functions → Personnel. Save the user settings. WebUI injects them on the next request across all Personnel models and chats for that user. Chat messages and request body parameters cannot switch presets.

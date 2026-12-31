@@ -901,13 +901,13 @@ def preview(tool, args, message, cwd):
     raise Refused(NARROW)
 
 
-async def confirm(call, tool, operation, fields):
+async def confirm(call, tool, operation, fields, *, limit=384):
     if not call:
         return "Interface indisponible"
     # Chat.svelte queues and keys tool_call by WebUI interaction_id. Its
     # ConfirmDialog slot renders name and arguments as text, outside Markdown.
     name = f"{tool} · {operation} · une fois"
-    if len(json.dumps(fields, ensure_ascii=False)) > 384:
+    if len(json.dumps(fields, ensure_ascii=False)) > limit:
         return "Aperçu trop long. Demandez une cible plus courte."
     try:
         async with asyncio.timeout(CONFIRM_SECONDS) as timer:
@@ -1335,6 +1335,73 @@ async def test_patch(args, call, status, message):
         raise Refused("Atelier indisponible ou résultat non enregistré. Aucun nouvel essai.") from None
     await status(f'TestPatch · {reply["status"]} · {name}')
     return json.dumps(reply, ensure_ascii=False)
+
+
+# Reserved owner command. No installed broker, environment switch, model tool,
+# GitHub write client or fallback to a Letta turn. Tests supply a local peer.
+def publication_broker():
+    return None
+
+
+async def review_publication(message, call, status, broker, unchanged):
+    require(broker is not None, "Publication désactivée. Aucun envoi à Letta ou à GitHub.")
+    repo = broker.repository
+    repos = github_repos()
+    require(repo in repos and len(repos) <= 2 and not PRIVATE_NAME.search(repo),
+            "Dépôt indisponible.")
+    match = re.fullmatch(r"!pr ([\w./-]{1,80})\n([^\n]+)\n([^\n]+)", message)
+    require(match, "Indiquez le fichier, puis les deux extraits publics sur deux lignes.")
+    path, old, new = match.groups()
+    edit = dict(path=path, old=old, new=new)
+    require(valid_edit(edit, dev_tool("!dev", call)) and not PRIVATE_NAME.search(path)
+            and not path.startswith(".") and "/." not in path, "Correctif refusé.")
+    result = json.loads(await test_patch(edit, call, status, message))
+    require(result["status"] == "passed", "Tests locaux non réussis. Publication bloquée.")
+    revision, task, diff = result["revision"], result["task"], result["diff"].encode()
+    artifact = Path(os.environ["DATA_DIR"]) / "personnel/patches" / f"{revision}-{task}.diff"
+    # Single-line edit. The private file holds the full context. Keep all
+    # source text out of browser events while identifying the exact line.
+    lines = result["diff"].split("\n")
+    hunk = re.fullmatch(r"@@ -(\d+)(?:,\d+)? [+]\d+(?:,\d+)? @@.*", lines[4]) if len(lines) > 4 else None
+    removed = [i for i, line in enumerate(lines[5:]) if line.startswith("-")]
+    require(hunk and len(removed) == 1, "Diff non vérifiable.")
+    line = int(hunk[1]) + removed[0]
+    checksum = hashlib.sha256(diff).hexdigest()
+    # Stable across new test tasks for the same change. The approval also
+    # covers the individual task, test outcome, complete diff and exact edit.
+    branch = "personnel/" + digest([repo, revision, path, checksum])[:32]
+    title = f"Update {path}"
+    body = f"Isolated tests passed on {revision}. Review the diff and CI before merge."
+    review = dict(repository=repo, base="main", revision=revision, branch=branch,
+                  edit=edit, result=result, title=title, body=body)
+    approved = digest(review)
+    fields = {
+        "Dépôt": repo, "Base": "main", "SHA": revision, "Branche neuve": branch,
+        "Fichier unique": path, "Ligne du fichier": line,
+        "Remplacement unique": "Message actuel, ligne 2 → ligne 3",
+        "Tests isolés": "passed", "Diff privé": artifact.name, "SHA-256 du diff": checksum,
+        "Titre": title, "Corps": body, "Empreinte": approved,
+        "Effets": "Branche publique et PR brouillon. CI possible dès la création. Sans fusion ni déploiement.",
+    }
+    refusal = await confirm(call, "PR", "Publier ce correctif et ouvrir une PR", fields, limit=1200)
+    if refusal:
+        raise Refused(refusal)
+    require(await unchanged() and digest(review) == approved
+            and os.environ.get("PERSONNEL_DEV_REVISION") == revision
+            and repos == github_repos() and repo == broker.repository,
+            "Demande modifiée. Nouvelle validation requise.")
+    try:
+        # Never submit the file itself. A replacement must invalidate consent.
+        with open(artifact, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            require(stat.S_ISREG(os.fstat(f.fileno()).st_mode) and f.read(16385) == diff,
+                    "Diff modifié. Nouvelle validation requise.")
+        number, head = await broker.submit(review, approved)
+        require(type(number) is int and number > 0 and SHA.fullmatch(head))
+    except Refused:
+        raise
+    except Exception:
+        raise Refused("Publication non confirmée. Vérifiez la branche et les PR avant tout nouvel essai.") from None
+    return f"PR #{number} · {repo} · {branch} · Contrôles via GitHubRead ci {head}"
 
 
 def github_repos():
@@ -1992,6 +2059,31 @@ async def execute(
 ):
     preferences = preferences or Preferences()
     cid = ledger.resume(mid, path, profile)
+    if re.match(r"^!pr(?:\s|$)", path[-1][2].lstrip()):
+        require(len(path) == 1 and ledger.fresh, "Ouvrez un nouveau chat pour cette commande locale.")
+        require(not any(map(attachments, path)) and preferences.web and source,
+                "Publication indisponible. Utilisez un chat texte avec lecture GitHub.")
+        from open_webui.models.chats import Chats
+        from open_webui.utils.misc import get_output_text
+
+        async def unchanged():
+            chat, uid = source
+            record = await Chats.get_chat_by_id_and_user_id(chat, uid)
+            if not record or record.id != chat or record.user_id != uid:
+                return False
+            messages = record.chat["history"]["messages"]
+            instructions = await folder_instructions(record.folder_id, uid)
+            return (digest([record.folder_id, instructions]) == ledger.scope
+                    and lineage(messages, mid, "personnel." + profile, get_output_text) == path
+                    and messages[path[-1][0]].get("user_id") == uid)
+
+        broker = publication_broker()
+        if broker is not None:
+            require(await unchanged(), "Demande non vérifiable.")
+        yield await review_publication(path[-1][2], call, status, broker, unchanged)
+        return
+    require(not any(entry[1] == "user" and re.match(r"^!pr(?:\s|$)", entry[2].lstrip())
+                    for entry in path[:-1]), "Commande locale dans l’historique. Ouvrez un nouveau chat.")
     vision = image_type(path[-1])
     if vision:
         cid = None
