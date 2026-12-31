@@ -5,9 +5,15 @@
 
   outputs = {nixpkgs, ...}: let
     forLinux = nixpkgs.lib.genAttrs ["x86_64-linux" "aarch64-linux"];
-    package = pkgs:
+    package = pkgs: let
+      reader = pkgs.python3.withPackages (ps: [ps.pypdf]);
+      worker = pkgs.writeShellScript "read-pdf" ''
+        exec ${reader}/bin/python -B -P ${./pdf_worker.py} ${pkgs.lib.getLib pkgs.libseccomp}/lib/libseccomp.so.2 "$@"
+      '';
+    in
       pkgs.runCommand "open-webui-letta-code" {} ''
         target=$out/share/open-webui-letta-code
+        install -Dm555 ${worker} "$target/read-pdf"
         install -Dm444 ${./pipe.py} "$target/pipe.py"
         install -Dm444 ${./register.py} "$target/register.py"
         install -Dm444 ${./personnel-research.md} "$target/personnel-research.md"
@@ -21,12 +27,14 @@
 
     checks = forLinux (system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      python = pkgs.python3.withPackages (ps: [ps.aiohttp ps.pydantic ps.lxml ps.yarl ps.pillow]);
+      python = pkgs.python3.withPackages (ps: [ps.aiohttp ps.pydantic ps.lxml ps.yarl ps.pillow ps.pypdf]);
       bridge = package pkgs;
     in {
       contract = pkgs.runCommand "letta-websocket-tests" {} ''
         export PYTHONPATH=${bridge}/share/open-webui-letta-code
         ${python}/bin/python -B ${./tests/test_pipe.py} -v
+        export PERSONNEL_PDF_WORKER=$PYTHONPATH/read-pdf
+        ${python}/bin/python -B ${./tests}/test_pdf.py -v
         touch $out
       '';
     });

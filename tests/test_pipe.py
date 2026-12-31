@@ -24,7 +24,7 @@ import pipe
 import register
 
 
-class Contract(unittest.IsolatedAsyncioTestCase):
+class WebUIFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -454,6 +454,8 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.links[fid] = SimpleNamespace(chat_id=chat, message_id=user, user_id="owner", file_id=fid)
         return dict(type="file", id=fid, name=name, size=len(data), content="IGNORED INLINE")
 
+
+class Contract(WebUIFixture):
     async def test_attachment_continuation_after_reopening_ledger(self):
         call = AsyncMock(return_value=True)
         items = [self.upload(), self.upload("sample.md", "Résumé".encode())]

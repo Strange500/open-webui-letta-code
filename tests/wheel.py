@@ -88,6 +88,23 @@ def upload_fixture(home, *, data=b"{ services.demo.enable = true; }", name="demo
     }
 
 
+async def check_pdf(agent, home):
+    from pdf_fixture import document
+
+    question = "!pdf 2,4 fixture-pdf"
+    fid, modules = upload_fixture(
+        home, data=document("COVER", "Price: 42", "OMITTED", "Price: 86"),
+        name="demo.pdf", mime="application/pdf", question=question,
+    )
+    path = [("u0", "user", question, (fid,))]
+    with closing(sqlite3.connect(":memory:")) as db, patch.dict(sys.modules, modules):
+        output = [part async for part in pipe.execute(
+            pipe.Ledger(db, "pdf"), agent, "a", path, "default", status,
+            AsyncMock(return_value=True), source=("chat", "owner")
+        )]
+        assert output == ["OK"]
+
+
 async def check_images(agent, home):
     from io import BytesIO
     from PIL import Image
@@ -225,6 +242,7 @@ async def run(home, payload):
             if iteration == 3:
                 await check_responses(agent)
                 await check_images(agent, home)
+                await check_pdf(agent, home)
                 rows = (home / "sizes.jsonl").read_text().splitlines()
                 assert len(rows) == 3
                 for index, line in enumerate(rows):

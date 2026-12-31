@@ -14,7 +14,14 @@ function fixtureResponse(params, model, apiKey) {
   const system = params.input[0].content;
   const parts = params.input.at(-1).content;
   const current = parts.map(p => p.text).join("");
-  if (turn > 3) {
+  if (current.includes("!pdf 2,4 fixture-pdf")) {
+    const pdf = JSON.parse(current.split("\n").at(-1));
+    if (params.tools?.length || parts.some(p => p.type !== "input_text") ||
+        current.includes("OMITTED") || pdf.total !== 4 || pdf.pages.length !== 2 ||
+        pdf.pages[0].page !== 2 || pdf.pages[0].text !== "Price: 42" ||
+        pdf.pages[1].page !== 4 || pdf.pages[1].text !== "Price: 86")
+      throw Error("PDF page contract");
+  } else if (turn > 3) {
     const images = params.input.flatMap(m => Array.isArray(m.content)
       ? m.content.filter(p => p.type === "input_image") : []);
     if (turn % 2 === 0) {
