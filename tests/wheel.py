@@ -58,18 +58,17 @@ async def check_responses(agent):
             ), counts
 
 
-def upload_fixture(home):
+def upload_fixture(home, *, data=b"{ services.demo.enable = true; }", name="demo.nix", mime=None, question="ping-0"):
     # WebUI API doubles, actual local bytes. Letta and its ledger restart below.
     fid = "00000000-0000-4000-8000-000000000001"
-    data = b"{ services.demo.enable = true; }"
-    path = home / f"{fid}_demo.nix"
+    path = home / f"{fid}_{name}"
     path.write_bytes(data)
-    row = SimpleNamespace(id=fid, user_id="owner", filename="demo.nix", path=str(path),
-                          meta=dict(size=len(data), file_hash=hashlib.sha256(data).hexdigest()))
+    row = SimpleNamespace(id=fid, user_id="owner", filename=name, path=str(path),
+                          meta=dict(content_type=mime, size=len(data), file_hash=hashlib.sha256(data).hexdigest()))
     link = SimpleNamespace(file_id=fid, chat_id="chat", message_id="u0", user_id="owner")
 
-    saved = dict(user_id="owner", role="user", content="ping-0",
-                 files=[dict(type="file", id=fid, name="demo.nix")])
+    saved = dict(user_id="owner", role="user", content=question,
+                 files=[dict(type="file", id=fid, name=name, status="uploaded", url=fid, content_type=mime)])
     chat = SimpleNamespace(id="chat", user_id="owner", chat={"history": {"messages": {"u0": saved}}})
 
     class LocalStorageProvider:
@@ -87,6 +86,37 @@ def upload_fixture(home):
             get_file_metadatas_by_ids=AsyncMock(return_value=[row]),
             get_file_by_id_and_user_id=AsyncMock(return_value=row))),
     }
+
+
+async def check_images(agent, home):
+    from io import BytesIO
+    from PIL import Image
+
+    tested = set()
+    for index, profile in enumerate(pipe.PROFILES):
+        fmt = "JPEG" if index % 2 else "PNG"
+        raw = BytesIO()
+        Image.new("RGB", (96, 64), "orange").save(raw, fmt)
+        mime = "image/" + fmt.lower()
+        model = "openai/" + (profile.rsplit("-", 1)[0] if index else "gpt-6-astra")
+        tested.add(model)
+        question = f"fixture {model} {fmt}"
+        fid, modules = upload_fixture(home, data=raw.getvalue(), name="capture." + fmt.lower(),
+                                      mime=mime, question=question)
+        path = [("u0", "user", question, (fid,), mime)]
+        with closing(sqlite3.connect(":memory:")) as db, patch.dict(sys.modules, modules):
+            ledger = pipe.Ledger(db, "image-" + profile)
+            output = [part async for part in pipe.execute(
+                ledger, agent, "a", path, profile, status, AsyncMock(return_value=True), source=("chat", "owner")
+            )]
+            assert output == ["OK"]
+            path.extend([("a", "assistant", "OK"), ("v", "user", "Text follow-up")])
+            output = [part async for part in pipe.execute(
+                ledger, agent, "b", path, profile, status, None, source=("chat", "owner")
+            )]
+            assert output == ["OK"]
+            assert db.execute("SELECT COUNT(DISTINCT conversation) FROM turns").fetchone() == (2,)
+    assert tested == pipe.IMAGE_MODELS
 
 
 async def run(home, payload):
@@ -194,6 +224,7 @@ async def run(home, payload):
                 await asyncio.sleep(0.1)
             if iteration == 3:
                 await check_responses(agent)
+                await check_images(agent, home)
                 rows = (home / "sizes.jsonl").read_text().splitlines()
                 assert len(rows) == 3
                 for index, line in enumerate(rows):

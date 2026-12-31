@@ -4,7 +4,7 @@ A server-side manifold Pipe for a **single-owner** installation with a persisten
 
 ## Nix package
 
-Run `nix build` to install the two Python sources and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp, yarl, lxml and Pydantic 2. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
+Run `nix build` to install the two Python sources and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp, yarl, lxml, Pillow and Pydantic 2. The package needs no separate interpreter at runtime. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
 
 Use `inputs.open-webui-letta-code.url = "github:Strange500/open-webui-letta-code";` and `inputs.open-webui-letta-code.inputs.nixpkgs.follows = "nixpkgs";` in a consuming flake. Reference `inputs.open-webui-letta-code.packages.${system}.default` for the package. Update just this input with `nix flake update open-webui-letta-code`. The flake exposes x86_64-linux and aarch64-linux outputs. CI exercises x86_64-linux, including the upstream Linux x86_64 wheel.
 
@@ -18,6 +18,15 @@ Tested protocol target [Letta Code 0.34.12](https://github.com/letta-ai/letta-co
 4. Choose `personnel.default` as DEFAULT_MODELS and disable the compatible API in WebUI. Disable automatic model tasks. To revert set PERSONNEL_NATIVE to 0, restore legacy settings and restart with the registration hook still present. The hook disables only its managed function. No conversations or memory are deleted.
 
 The hook uses models/functions.py insert_new_function and update_function_by_id. It leaves other Functions alone and rejects a conflicting ID. The bulk sync route could remove other Functions. Function source executes inside WebUI with the same privileges as the application. Always pin and review changes.
+
+## Screenshot analysis
+
+In a saved chat, choose one Personnel profile, attach one local PNG or JPEG with a question and check the confirmation before sending it to the indicated model. Crop private data first. Original files remain in WebUI even if you decline. Letta stores the cleaned copy in its local transcript after submission. Deleting the chat does not erase that transcript or backups. Text in the image and the answer may be sensitive. Use the existing OAuth-only installation with automatic tasks disabled and keep request body and debug tracing off.
+
+* [WebUI 0.14.1](https://github.com/open-webui/open-webui/blob/v0.14.1/src/lib/components/chat/MessageInput.svelte) uploads a saved raster as a file with the file ID as its URL. [Chat.svelte](https://github.com/open-webui/open-webui/blob/v0.14.1/src/lib/components/chat/Chat.svelte) excludes it from retrieval files. [main.py](https://github.com/open-webui/open-webui/blob/v0.14.1/backend/open_webui/main.py) links it to the user turn. The Pipe checks author, chat, message, ChatFile and file ownership. It ignores middleware image_url blocks and accepts only WebUI local storage. Temporary chats, remote URLs, inline images, shared files, mixed uploads and reuse of a file ID linked only to an earlier turn are unsupported.
+* Both input and cleaned output are limited to 4 MiB. Maximum input is 4,096 pixels per side and 8,388,608 pixels total. Pillow checks the actual format, applies orientation, composites on white and encodes a fresh static RGB image within 2,000 × 2,000. These bounds apply in the Pipe after WebUI upload and middleware processing.
+* [Letta 0.34.12](https://github.com/letta-ai/letta-code/blob/v0.34.12/src/types/protocol_v2.ts) lists profiles without modalities. The exact handles in IMAGE_MODELS are verified by the pinned Linux wheel test against the resolved model.input, ChatGPT sign-in path and Responses input_image. It mocks the provider call. It cannot verify the account, live model or an overridden catalog. Recheck on upgrades. No OCR, provider switch or text fallback.
+* Each confirmed image gets a fresh strict parent conversation with quoted text ancestry, no external tools, an empty client tool allowlist and strict [image handling](https://github.com/letta-ai/letta-code/blob/v0.34.12/src/utils/message-image-normalization.ts). The ledger verifies the attachment IDs, media type and text before allowing a follow-up. Use separate chats for screenshots and text files. Tool approvals remain disabled on attachment branches. Follow-ups quote the text including the answer into a new conversation and never reload previous pixels. Regenerating the image turn requires confirmation again. The same agent and Letta-managed memory remain in use.
 
 ## Text attachments in saved chats
 

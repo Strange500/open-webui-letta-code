@@ -44,6 +44,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.sent = asyncio.Event()
         self.scenario = "normal"
         self.mode = "strict"
+        self.model = "openai/gpt-6-astra"
         self.decisions = []
         self.errors = []
 
@@ -168,6 +169,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 else:
                     cid = m["conversation_id"]
                     self.assertIn(cid, self.created)
+                external = m["external_tools"]
                 rt = dict(agent_id=m["agent_id"], conversation_id=cid)
                 await emit(
                     "update_device_status", device_status={"current_permission_mode": self.mode, "current_working_directory": "/data"}
@@ -179,7 +181,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     dict(
                         reply,
                         runtime=rt,
-                        agent=dict(id=rt["agent_id"], name="Personnel", model="openai/gpt-6-astra"),
+                        agent=dict(id=rt["agent_id"], name="Personnel", model=self.model),
                         conversation={"id": cid},
                     )
                 )
@@ -241,6 +243,10 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                     continue
                 (user,) = m["payload"]["messages"]
                 self.assertEqual(user["role"], "user")
+                if isinstance(user["content"], list):
+                    self.assertFalse(external)
+                    self.assertEqual(m["payload"]["client_tool_allowlist"], [])
+                    self.assertEqual(m["payload"]["image_failure_mode"], "strict")
                 self.inputs.append((cid, user["content"]))
                 self.sent.set()
                 await ws.send_json(
@@ -365,6 +371,8 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                         )
                     await emit("update_queue", queue=[])
                     await text("Synthèse")
+                elif isinstance(user["content"], list):
+                    await text("image OK")
                 else:
                     await text("**")
                     await text(user["content"] + "**")
@@ -1235,6 +1243,125 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn(label, result)
                 self.assertNotIn("PRIVATE", result)
+
+    def screenshot(self, fmt="PNG", size=(64, 32)):
+        from io import BytesIO
+        from PIL import Image, PngImagePlugin
+
+        raw = BytesIO()
+        meta = PngImagePlugin.PngInfo()
+        meta.add_text("Comment", "SYNTHETIC-METADATA")
+        Image.new("RGB", size, "red").save(raw, fmt, pnginfo=meta)
+        mime = "image/" + fmt.lower()
+        ref = self.upload("synthetic." + fmt.lower(), raw.getvalue())
+        self.ref = dict(ref, status="uploaded", content_type=mime, url=ref["id"])
+        self.uploaded = self.uploads[ref["id"]]
+        self.uploaded.meta["content_type"] = mime
+        self.link = self.links[ref["id"]]
+
+    async def test_image_and_text_followup(self):
+        import base64
+
+        self.screenshot()
+        confirm = AsyncMock(return_value=True)
+        result = await self.ask(files=[self.ref], carried=[], call=confirm)
+        self.assertEqual(result, ["image OK"])
+        self.file_lookup.assert_awaited_once_with(self.ref["id"], "owner")
+        self.assertEqual(self.link.message_id, "ua1")
+        self.assertIn("Transmettre au modèle", str(confirm.call_args))
+        cid, (text, image) = self.inputs[0]
+        self.assertEqual(text, dict(type="text", text="Aa1"))
+        self.assertEqual(image["source"]["media_type"], "image/png")
+        encoded = image["source"]["data"]
+        self.assertFalse(b"SYNTHETIC-METADATA" in base64.b64decode(encoded))
+        self.assertFalse(encoded in str([self.events, confirm.call_args, result]))
+        self.assertFalse(encoded.encode() in (self.root / "personnel/turns.sqlite").read_bytes())
+        Path(self.uploaded.path).unlink()
+        await self.ask(mid="a2", parent="a1")
+        cid2, history = self.inputs[-1]
+        self.assertNotEqual(cid, cid2)
+        self.assertIsInstance(history, str)
+        self.assertIn("image OK", history)
+        self.assertFalse(encoded in history)
+        self.file_lookup.assert_awaited_once()
+        await self.ask(mid="a3", parent="a2")
+        self.assertEqual(self.inputs[-1], (cid2, "Aa3"))
+
+    async def test_image_jpeg_and_dimensions(self):
+        self.screenshot("JPEG", (2200, 1100))
+        confirm = AsyncMock(return_value=True)
+        await self.ask(files=[self.ref], carried=[], call=confirm)
+        self.assertIn("2000 × 1000", str(confirm.call_args))
+        self.assertEqual(self.inputs[0][1][1]["source"]["media_type"], "image/jpeg")
+
+    async def test_image_owner_and_binding(self):
+        self.screenshot()
+        for obj, attr in [(self.link, key) for key in ("chat_id", "message_id", "user_id", "file_id")] + [
+            (self.uploaded, "user_id"), (self.uploaded, "id"), (self.uploaded, "path")
+        ]:
+            with patch.object(obj, attr, "other"):
+                self.assertIn(pipe.FILE_ACCESS, "".join(await self.ask(files=[self.ref], carried=[])))
+        self.assertEqual(self.connections, 0)
+
+    async def test_image_invalid_format_size_and_count(self):
+        self.screenshot()
+        for files in ([self.ref] * 2, [dict(self.ref, url="https://example.invalid/")],
+                      [dict(self.ref, type="image")], [dict(self.ref, type="filesystem")]):
+            self.assertIn("⚠", "".join(await self.ask(files=files, carried=[])))
+        self.file_lookup.assert_not_awaited()
+        self.uploaded.meta["content_type"] = "image/jpeg"
+        self.ref["content_type"] = "image/jpeg"
+        self.assertIn(pipe.IMAGE_ERROR, "".join(await self.ask(files=[self.ref], carried=[])))
+        self.uploaded.meta["size"] = pipe.IMAGE_LIMIT + 1
+        self.assertIn(pipe.IMAGE_SIZE_ERROR, "".join(await self.ask(files=[self.ref], carried=[])))
+        self.screenshot(size=(4097, 1))
+        self.assertIn(pipe.IMAGE_SIZE_ERROR, "".join(await self.ask(files=[self.ref], carried=[])))
+        self.assertEqual(self.connections, 0)
+
+    async def test_image_requires_consent_and_verified_model(self):
+        self.screenshot()
+        for decision in (False, 1, None):
+            result = await self.ask(files=[self.ref], carried=[], call=AsyncMock(return_value=decision))
+            self.assertIn("Capture non transmise", "".join(result))
+        confirm = AsyncMock(return_value=True)
+        self.model = "openai/gpt-5-text"
+        result = await self.ask(files=[self.ref], carried=[], call=confirm)
+        self.assertIn("Vision non vérifiée", "".join(result))
+        confirm.assert_not_awaited()
+        self.assertFalse(self.inputs)
+
+    async def test_image_no_web_or_delegation(self):
+        self.screenshot()
+        confirm = AsyncMock(return_value=True)
+        for text in ("!web test", "!dev"):
+            await self.ask(files=[self.ref], carried=[], text=text, call=confirm)
+        self.assertEqual(self.connections, 0)
+        self.scenario = "approval"
+        await self.ask(files=[self.ref], carried=[], call=confirm)
+        self.assertEqual(self.decisions, ["deny"])
+        confirm.assert_awaited_once()
+
+    async def test_image_link_revoked_during_consent(self):
+        self.screenshot()
+
+        async def revoke(event):
+            self.links.clear()
+            return True
+
+        result = await self.ask(files=[self.ref], carried=[], call=revoke)
+        self.assertIn(pipe.FILE_ACCESS, "".join(result))
+        self.assertFalse(self.inputs)
+
+    async def test_image_selection_and_mixed_uploads(self):
+        self.screenshot()
+        confirm = AsyncMock(return_value=True)
+        for kwargs in (dict(submitted=[]), dict(submitted=[dict(self.ref, content_type="image/jpeg")]),
+                       dict(carried=[self.ref])):
+            result = await self.ask(files=[self.ref], call=confirm, **kwargs)
+            self.assertIn("⚠", "".join(result))
+        await self.ask(files=[self.ref, self.upload()], carried=[], call=confirm)
+        self.file_lookup.assert_not_awaited()
+        confirm.assert_not_awaited()
 
     async def test_fail_closed(self):
         await self.ask(uid="other")
