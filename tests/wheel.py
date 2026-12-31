@@ -213,10 +213,11 @@ async def run(home, payload):
                     ) as test_patch:
                         result = [part async for part in pipe.execute(
                             pipe.Ledger(db, "dev"), agent, "turn",
-                            [("u", "user", "!dev fixture-dev")], "default", track, approve,
+                            [("u", "user", "!dev fixture-dev\nx\ny")], "default", track, approve,
                             pipe.Preferences(web=False)
                         )]
-                        test_patch.assert_awaited_once_with(dict(path="demo.py", old="x", new="y"), approve, track)
+                        test_patch.assert_awaited_once_with(dict(path="demo.py", old="x", new="y"),
+                                                          approve, track, "!dev fixture-dev\nx\ny")
                         assert result == ["tested offline"], result
 
                     async def consent(event):

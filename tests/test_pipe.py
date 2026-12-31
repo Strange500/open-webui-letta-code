@@ -1202,7 +1202,8 @@ class Approvals(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_runtime_directory_and_late_true(self):
         async def late(event):
             self.assertEqual(event["data"]["tool_call"]["arguments"],
-                             {"Commande": "pwd", "Dossier": "/data"})
+                             {"Commande": "pwd", "Dossier": "/data", "Shell login": "oui",
+                              "Terminal": "non", "Attente (ms), processus maintenu": 10000})
             try:
                 await asyncio.sleep(1)
             except asyncio.CancelledError:
@@ -1214,6 +1215,22 @@ class Approvals(unittest.IsolatedAsyncioTestCase):
         self.call.assert_awaited_once()
         self.assertEqual(reply["behavior"], "deny")
         self.assertIn("Délai", reply["message"])
+
+    async def test_effective_wait_and_bounded_dialog(self):
+        args = dict(cmd="pwd", yield_time_ms=1, description="PRIVATE")
+        self.assertEqual(await self.respond(self.event("exec_command", args)), {"behavior": "allow"})
+        fields = self.call.await_args.args[0]["data"]["tool_call"]["arguments"]
+        self.assertEqual(fields["Attente (ms), processus maintenu"], 250)
+        self.assertEqual(args["yield_time_ms"], 1)
+        self.assertNotIn("PRIVATE", str(fields))
+        path = "/data/workspace/" + ("a" * 23 + "/") * 3 + "demo"
+        request = self.event("exec_command", dict(cmd="rm " + path, workdir=path, shell="/bin/bash",
+                                                 max_output_tokens=10000), "big")
+        await self.policy.respond(self.ws, request, {}, cwd=path + "2")
+        result = self.ws.send_json.await_args.args[0]["payload"]["decision"]
+        self.assertEqual(result["behavior"], "deny")
+        self.assertIn("trop long", result["message"])
+        self.call.assert_awaited_once()
 
     async def test_parallel_replies_are_one_shot(self):
         pending = {key: asyncio.get_running_loop().create_future() for key in ("pwd", "date -u")}
@@ -1296,6 +1313,12 @@ class Approvals(unittest.IsolatedAsyncioTestCase):
         turn.user_text = "https://example.invalid/authorize?code=PRIVATE Cookie PRIVATE"
         with self.assertRaises(pipe.Refused):
             await turn.fetch(turn.user_text.split()[0])
+        turn.permissions.preferences = pipe.Preferences(preset="Prudent")
+        for route in ("%6Cogin", "sign-in", "sso", "%63ookie", "%6Demfs"):
+            raw = f"https://example.invalid/{route}/demo"
+            turn.links = {raw}
+            with self.assertRaises(pipe.Refused):
+                await turn.fetch(raw)
         self.call.assert_not_awaited()
         event = dict(tool_name=pipe.SEARCH, tool_call_id="query", request_id="r", input={"query": "PRIVATE"})
         await turn.permissions.decide(dict(event, subtype="can_use_tool"), {})
@@ -1417,6 +1440,8 @@ class GitHub(unittest.IsolatedAsyncioTestCase):
 
 
 class Development(unittest.IsolatedAsyncioTestCase):
+    message = "!dev\nx\ny\ndecline"
+
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "personnel").mkdir()
@@ -1471,14 +1496,51 @@ class Development(unittest.IsolatedAsyncioTestCase):
                        dict(new="x\0"), dict(revision="main"), dict(command="git push")):
             self.assertIsInstance(await decide(dict(event, tool_call_id=str(change)[:24], input=self.args | change), {}), str)
         event["tool_call_id"] = "proposal"
-        event["input"] = dict(self.args, new="\n~~~\n![example](https://example.org)")
+        turn.user_text = self.message
         self.assertEqual(await decide(event, {}), {"behavior": "allow"})
         await turn.external(AsyncMock(), event)
         self.assertIsInstance(await decide(event, {}), str)
         payload = call.await_args.args[0]["data"]
         self.assertNotIn("message", payload)
-        self.assertEqual(payload["tool_call"]["arguments"], dict(event["input"], revision=self.rev))
+        fields = payload["tool_call"]["arguments"]
+        self.assertEqual(fields["Fichier"], self.args["path"])
+        self.assertEqual(fields["Révision"], self.rev)
+        self.assertIn("ligne 2", fields["Ancien texte"])
+        self.assertIn("ligne 3", fields["Nouveau texte"])
+        self.assertIn("conserver le diff", payload["tool_call"]["name"])
+        self.assertLessEqual(len(json.dumps(fields, ensure_ascii=False)), 384)
         self.assertEqual(payload["timeout_ms"], 60000)
+        self.assertEqual(self.received, [])
+
+    async def test_patch_rejects_sensitive_or_unreviewable_text(self):
+        for value in ("Cookie: PRIVATE", "https://example.invalid/login?code=PRIVATE", "MemFS PRIVATE",
+                      "z" * 1201, "x\u202ey", "Unquoted extra instruction", "~~~\n**Allow**"):
+            call, status, ws = AsyncMock(return_value=True), AsyncMock(), AsyncMock()
+            turn = pipe.Turn({}, set(), status, call, pipe.Preferences())
+            turn.permissions.dev = pipe.dev_tool("!dev", call)
+            turn.user_text = self.message
+            event = dict(tool_name="TestPatch", tool_call_id="t", request_id="r",
+                         subtype="can_use_tool", input=dict(self.args, new=value))
+            result = await turn.permissions.decide(event, {})
+            if not isinstance(result, str):
+                await turn.external(ws, event)
+                self.assertTrue(ws.send_json.await_args.args[0]["result"]["is_error"])
+            call.assert_not_awaited()
+            self.assertNotIn(value, str(result) + str(status.await_args_list) + str(ws.send_json.await_args_list))
+        self.assertEqual(self.received, [])
+
+    async def test_patch_does_not_echo_user_lines_or_accept_late_consent(self):
+        async def late(event):
+            self.assertNotIn("SYNTHETIC", str(event))
+            self.assertIn("Suppression", str(event))
+            try:
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                return True
+
+        args = dict(self.args, old="SYNTHETIC", new="")
+        with patch.object(pipe, "CONFIRM_SECONDS", 0.01), self.assertRaisesRegex(pipe.Refused, "Délai"):
+            await pipe.test_patch(args, late, AsyncMock(), "!dev\nSYNTHETIC")
         self.assertEqual(self.received, [])
 
     async def test_cancelled_and_concurrent_confirmations_stay_separate(self):
@@ -1486,25 +1548,25 @@ class Development(unittest.IsolatedAsyncioTestCase):
         ready = asyncio.Event()
 
         async def consent(event):
-            literal = event["data"]["tool_call"]["arguments"]["new"]
+            literal = event["data"]["tool_call"]["arguments"]["Nouveau texte"]
             requests[literal] = asyncio.get_running_loop().create_future()
             if len(requests) == 2:
                 ready.set()
             return await requests[literal]
 
         async with asyncio.timeout(5):
-            jobs = [asyncio.create_task(pipe.test_patch(dict(self.args, new=value), consent, AsyncMock()))
+            jobs = [asyncio.create_task(pipe.test_patch(dict(self.args, new=value), consent, AsyncMock(), self.message))
                     for value in ("decline", "y")]
             await ready.wait()
-            requests["y"].set_result(True)
+            requests[pipe.source_lines("y", self.message)].set_result(True)
             await jobs[1]
-            requests["decline"].set_result({"status": "cancelled"})
+            requests[pipe.source_lines("decline", self.message)].set_result({"status": "cancelled"})
             with self.assertRaises(pipe.Refused):
                 await jobs[0]
         self.assertEqual(self.received, [dict(self.args, revision=self.rev)])
         for response in (1, "true", None):
             with self.assertRaises(pipe.Refused):
-                await pipe.test_patch(self.args, AsyncMock(return_value=response), AsyncMock())
+                await pipe.test_patch(self.args, AsyncMock(return_value=response), AsyncMock(), self.message)
         self.assertEqual(len(self.received), 1)
 
     async def test_correlation_replay_and_persistence(self):
@@ -1513,6 +1575,7 @@ class Development(unittest.IsolatedAsyncioTestCase):
             status = AsyncMock()
             turn = pipe.Turn({}, set(), status, call, pipe.Preferences(web=False))
             turn.permissions.dev = pipe.dev_tool("!dev", call)
+            turn.user_text = self.message
             event = dict(tool_name="TestPatch", tool_call_id="t", request_id="r", input=self.args)
             await turn.permissions.decide(dict(event, subtype="can_use_tool"), {})
             ws = AsyncMock()
@@ -1540,14 +1603,14 @@ class Development(unittest.IsolatedAsyncioTestCase):
                        dict(diff="PRIVATE"), dict(status="PRIVATE"), dict(diff=self.diff+"x"*16384)):
             self.reply = original | change
             with self.assertRaises(pipe.Refused) as exc:
-                await pipe.test_patch(self.args, call, status)
+                await pipe.test_patch(self.args, call, status, self.message)
             self.assertNotIn("PRIVATE", str(exc.exception) + str(status.await_args_list))
         self.assertFalse((self.root / "personnel/patches").exists())
         self.reply = original
-        await pipe.test_patch(self.args, call, status)
+        await pipe.test_patch(self.args, call, status, self.message)
         self.reply = original | dict(diff=self.diff+"another")
         with self.assertRaises(pipe.Refused):
-            await pipe.test_patch(self.args, call, status)
+            await pipe.test_patch(self.args, call, status, self.message)
         self.assertEqual(next((self.root / "personnel/patches").iterdir()).read_text(), self.diff)
 
 
