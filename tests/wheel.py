@@ -1,7 +1,9 @@
 """Integration with the verified Letta 0.34.12 wheel payload on Linux x86_64."""
 
 import asyncio
-from unittest.mock import call, patch
+import hashlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call, patch
 import json
 import os
 from pathlib import Path
@@ -54,6 +56,67 @@ async def check_responses(agent):
                 cache_write_tokens=128 if index == 2 else 0,
                 reasoning_tokens=3 if index == 2 else 0,
             ), counts
+
+
+def upload_fixture(home, *, data=b"{ services.demo.enable = true; }", name="demo.nix", mime=None, question="ping-0"):
+    # WebUI API doubles, actual local bytes. Letta and its ledger restart below.
+    fid = "00000000-0000-4000-8000-000000000001"
+    path = home / f"{fid}_{name}"
+    path.write_bytes(data)
+    row = SimpleNamespace(id=fid, user_id="owner", filename=name, path=str(path),
+                          meta=dict(content_type=mime, size=len(data), file_hash=hashlib.sha256(data).hexdigest()))
+    link = SimpleNamespace(file_id=fid, chat_id="chat", message_id="u0", user_id="owner")
+
+    saved = dict(user_id="owner", role="user", content=question,
+                 files=[dict(type="file", id=fid, name=name, status="uploaded", url=fid, content_type=mime)])
+    chat = SimpleNamespace(id="chat", user_id="owner", chat={"history": {"messages": {"u0": saved}}})
+
+    class LocalStorageProvider:
+        get_file = staticmethod(str)
+
+    return fid, {
+        "open_webui.config": SimpleNamespace(UPLOAD_DIR=home),
+        "open_webui.storage.provider": SimpleNamespace(
+            Storage=LocalStorageProvider(), LocalStorageProvider=LocalStorageProvider),
+        "open_webui.models.chats": SimpleNamespace(Chats=SimpleNamespace(
+            get_chat_by_id_and_user_id=AsyncMock(return_value=chat),
+            get_chat_files_by_chat_id_and_message_id=AsyncMock(return_value=[link]))),
+        "open_webui.models.files": SimpleNamespace(Files=SimpleNamespace(
+            get_owner_ids_by_file_ids=AsyncMock(return_value={fid: "owner"}),
+            get_file_metadatas_by_ids=AsyncMock(return_value=[row]),
+            get_file_by_id_and_user_id=AsyncMock(return_value=row))),
+    }
+
+
+async def check_images(agent, home):
+    from io import BytesIO
+    from PIL import Image
+
+    tested = set()
+    for index, profile in enumerate(pipe.PROFILES):
+        fmt = "JPEG" if index % 2 else "PNG"
+        raw = BytesIO()
+        Image.new("RGB", (96, 64), "orange").save(raw, fmt)
+        mime = "image/" + fmt.lower()
+        model = "openai/" + (profile.rsplit("-", 1)[0] if index else "gpt-6-astra")
+        tested.add(model)
+        question = f"fixture {model} {fmt}"
+        fid, modules = upload_fixture(home, data=raw.getvalue(), name="capture." + fmt.lower(),
+                                      mime=mime, question=question)
+        path = [("u0", "user", question, (fid,), mime)]
+        with closing(sqlite3.connect(":memory:")) as db, patch.dict(sys.modules, modules):
+            ledger = pipe.Ledger(db, "image-" + profile)
+            output = [part async for part in pipe.execute(
+                ledger, agent, "a", path, profile, status, AsyncMock(return_value=True), source=("chat", "owner")
+            )]
+            assert output == ["OK"]
+            path.extend([("a", "assistant", "OK"), ("v", "user", "Text follow-up")])
+            output = [part async for part in pipe.execute(
+                ledger, agent, "b", path, profile, status, None, source=("chat", "owner")
+            )]
+            assert output == ["OK"]
+            assert db.execute("SELECT COUNT(DISTINCT conversation) FROM turns").fetchone() == (2,)
+    assert tested == pipe.IMAGE_MODELS
 
 
 async def run(home, payload):
@@ -115,6 +178,7 @@ async def run(home, payload):
     }
     copy = home / "fixture"
     app = copy / "app/letta.js"
+    fid, modules = upload_fixture(home)
     for iteration in range(4):
         if iteration == 2:
             # Replace only the deterministic provider in a private copy. Keep the
@@ -160,6 +224,7 @@ async def run(home, payload):
                 await asyncio.sleep(0.1)
             if iteration == 3:
                 await check_responses(agent)
+                await check_images(agent, home)
                 rows = (home / "sizes.jsonl").read_text().splitlines()
                 assert len(rows) == 3
                 for index, line in enumerate(rows):
@@ -213,10 +278,11 @@ async def run(home, payload):
                     ) as test_patch:
                         result = [part async for part in pipe.execute(
                             pipe.Ledger(db, "dev"), agent, "turn",
-                            [("u", "user", "!dev fixture-dev")], "default", track, approve,
+                            [("u", "user", "!dev fixture-dev\nx\ny")], "default", track, approve,
                             pipe.Preferences(web=False)
                         )]
-                        test_patch.assert_awaited_once_with(dict(path="demo.py", old="x", new="y"), approve, track)
+                        test_patch.assert_awaited_once_with(dict(path="demo.py", old="x", new="y"),
+                                                          approve, track, "!dev fixture-dev\nx\ny")
                         assert result == ["tested offline"], result
 
                     async def consent(event):
@@ -293,16 +359,19 @@ async def run(home, payload):
                         assert chunks[0] == "launched" and chunks[-1].strip() == "summary"
                 continue
             for profile, path in paths.items():
-                with closing(sqlite3.connect(home / "test.db")) as db:
+                attached = profile == "gpt-6-astra-low"
+                with closing(sqlite3.connect(home / "test.db")) as db, patch.dict(sys.modules, modules):
                     mid = f"a{iteration}"
                     folder, prompt = folders.get(profile, (None, ""))
-                    path.append((f"u{iteration}", "user", f"ping-{iteration}"))
+                    entry = (f"u{iteration}", "user", f"ping-{iteration}")
+                    path.append((*entry, (fid,)) if attached and not iteration else entry)
+                    accept = AsyncMock(return_value=True) if attached and not iteration else None
                     output = "".join(
                         [
                             part
                             async for part in pipe.execute(
                                 pipe.Ledger(db, profile, folder, prompt),
-                                agent, mid, path, profile, status, None
+                                agent, mid, path, profile, status, accept, source=("chat", "owner")
                             )
                         ]
                     )
@@ -325,14 +394,19 @@ async def run(home, payload):
                         # Count markers before removing that prefix for comparisons.
                         assert sum(u.count('"system_prompt"') for u in users) == int(bool(prompt))
                         users = [u.rpartition("</system-reminder>")[2] for u in users]
-                        if prompt:
+                        if attached:
+                            assert users[0].startswith("ping-0")
+                            assert sum(u.count("services.demo.enable") for u in users) == 1
+                            if accept:
+                                accept.assert_awaited_once()
+                        elif prompt:
                             assert json.loads(users[0].splitlines()[1]) == {"system_prompt": prompt}
                             assert users[0].endswith("\n\nping-0")
                         else:
                             assert users[0] == "ping-0"
                         if iteration:
                             assert users[1] == "ping-1"
-                            print(profile, "folder" if prompt else "plain", "then plain after restart: OK")
+                            print(profile, "file" if attached else "folder" if prompt else "plain", "then plain after restart: OK")
                         assert (
                             await pipe.recover(
                                 session,

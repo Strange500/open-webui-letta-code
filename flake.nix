@@ -21,7 +21,7 @@
 
     checks = forLinux (system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      python = pkgs.python3.withPackages (ps: [ps.aiohttp ps.pydantic ps.lxml ps.yarl]);
+      python = pkgs.python3.withPackages (ps: [ps.aiohttp ps.pydantic ps.lxml ps.yarl ps.pillow]);
       bridge = package pkgs;
     in {
       contract = pkgs.runCommand "letta-websocket-tests" {} ''

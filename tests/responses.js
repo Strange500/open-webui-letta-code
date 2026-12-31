@@ -6,7 +6,7 @@ let fixtureMemory;
 function fixtureResponse(params, model, apiKey) {
   const turn = ++fixtureTurn;
   if (!isChatGPTSignIn(model, apiKey) || !params.prompt_cache_key ||
-      (turn > 1 && fixtureKey !== params.prompt_cache_key)) throw Error("profile or affinity");
+      (turn > 1 && turn <= 3 && fixtureKey !== params.prompt_cache_key)) throw Error("profile or affinity");
   fixtureKey = params.prompt_cache_key;
 
   // Size the actual serialized tool schemas and message history. Split the core
@@ -14,21 +14,38 @@ function fixtureResponse(params, model, apiKey) {
   const system = params.input[0].content;
   const parts = params.input.at(-1).content;
   const current = parts.map(p => p.text).join("");
-  const marker = "Reply OK";
-  const external = t => ["PublicSearch", "PublicFetch", "GitHubRead"].includes(t.name);
-  if (!fixtureMemory || !system.includes(fixtureMemory) || !current.endsWith(marker) ||
-      params.tools.filter(external).length !== 3) throw Error("unexpected fixture layout");
-  const previous = params.input.slice(1, -1);
-  const sizes = {
-    system: estimateSerializedTokens(system.replace(fixtureMemory, "")),
-    memory: estimateSerializedTokens(fixtureMemory),
-    tools: estimateSerializedTokens(params.tools.filter(t => !external(t))),
-    external: estimateSerializedTokens(params.tools.filter(external)),
-    history: previous.length ? estimateSerializedTokens(previous) : 0,
-    reminder: estimateSerializedTokens(current.slice(0, -marker.length)),
-    user: estimateSerializedTokens(marker)
-  };
-  __require("node:fs").appendFileSync("sizes.jsonl", JSON.stringify(sizes) + "\n");
+  if (turn > 3) {
+    const images = params.input.flatMap(m => Array.isArray(m.content)
+      ? m.content.filter(p => p.type === "input_image") : []);
+    if (turn % 2 === 0) {
+      const expected = "fixture openai/" + model.id + " ";
+      const mime = current.endsWith(expected + "PNG") ? "png" :
+        current.endsWith(expected + "JPEG") ? "jpeg" : null;
+      if (!mime || model.provider !== "openai" || model.api !== "openai-responses" ||
+          !model.input.includes("image") || params.tools?.length ||
+          images.length !== 1 || images[0] !== parts.at(-1) ||
+          !images[0].image_url.startsWith("data:image/" + mime + ";base64,"))
+        throw Error("image contract");
+    } else if (images.length || !current.endsWith("Text follow-up") || !current.includes("fixture openai/")) {
+      throw Error("image replay or missing text history");
+    }
+  } else {
+    const marker = "Reply OK";
+    const external = t => ["PublicSearch", "PublicFetch", "GitHubRead"].includes(t.name);
+    if (!fixtureMemory || !system.includes(fixtureMemory) || !current.endsWith(marker) ||
+        params.tools.filter(external).length !== 3) throw Error("unexpected fixture layout");
+    const previous = params.input.slice(1, -1);
+    const sizes = {
+      system: estimateSerializedTokens(system.replace(fixtureMemory, "")),
+      memory: estimateSerializedTokens(fixtureMemory),
+      tools: estimateSerializedTokens(params.tools.filter(t => !external(t))),
+      external: estimateSerializedTokens(params.tools.filter(external)),
+      history: previous.length ? estimateSerializedTokens(previous) : 0,
+      reminder: estimateSerializedTokens(current.slice(0, -marker.length)),
+      user: estimateSerializedTokens(marker)
+    };
+    __require("node:fs").appendFileSync("sizes.jsonl", JSON.stringify(sizes) + "\n");
+  }
   const usage = {input_tokens: 21224, output_tokens: 5, total_tokens: 21229};
   if (turn === 2) {
     usage.input_tokens_details = {cached_tokens: 0, cache_write_tokens: 0};
