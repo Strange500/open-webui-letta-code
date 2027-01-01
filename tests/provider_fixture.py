@@ -77,7 +77,8 @@ async def check_switch(home, agent, fixture, status, *, initial=False):
         )])
 
     first = [("u1", "user", "red-request")]
-    model = dict(id=HANDLE, handle=HANDLE, effort="", label="Loopback")
+    # 0.34.12 uses the provider-native model ID for a unique catalog entry.
+    model = dict(id=MODEL, handle=HANDLE, effort="", label="Loopback")
     with closing(sqlite3.connect(home / "providers.db")) as db, patch.dict(
         os.environ, PERSONNEL_MODELS=json.dumps({"blue": model})
     ):
