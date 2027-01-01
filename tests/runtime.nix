@@ -17,7 +17,11 @@ in
     cp -r ${./.} tests
     unzip -q ${wheel} 'letta_code/_payload/*'
     patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} \
-      --set-rpath ${pkgs.stdenv.cc.cc.lib}/lib letta_code/_payload/bin/node
+      --force-rpath --set-rpath ${pkgs.stdenv.cc.cc.lib}/lib letta_code/_payload/bin/node
+    # Exercise native modules in the Nix sandbox with a disposable HOME.
+    DO_NOT_TRACK=1 LETTA_LOCAL_BACKEND_EXECUTOR=deterministic \
+      letta_code/_payload/bin/node letta_code/_payload/app/letta.js --backend local \
+      agents create --name Check --pinned --model openai/gpt-6-astra >/dev/null
     ${python}/bin/python -B tests/wheel.py letta_code/_payload
     touch "$out"
   ''
