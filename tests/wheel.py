@@ -17,6 +17,7 @@ from contextlib import closing
 from subprocess import DEVNULL, Popen, check_output
 
 import pipe
+from test_mcp import check_mcp
 
 
 async def status(label):
@@ -163,6 +164,7 @@ async def run(home, payload):
             stderr=DEVNULL,
         )
     )["id"]
+    check_mcp(cli, env, agent)
     # Nonfunctional provider metadata solely for the bundled pi-ai catalog.
     auth = home / ".letta/lc-local-backend/providers/auth.json"
     auth.parent.mkdir(exist_ok=True)
