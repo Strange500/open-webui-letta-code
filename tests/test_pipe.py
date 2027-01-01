@@ -24,7 +24,7 @@ import pipe
 import register
 
 
-class Contract(unittest.IsolatedAsyncioTestCase):
+class WebUIFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -453,6 +453,18 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         )
         self.links[fid] = SimpleNamespace(chat_id=chat, message_id=user, user_id="owner", file_id=fid)
         return dict(type="file", id=fid, name=name, size=len(data), content="IGNORED INLINE")
+
+
+class Contract(WebUIFixture):
+    async def test_publication_command_disabled_before_letta(self):
+        call = AsyncMock(return_value=True)
+        for i, text in enumerate(("!pr", "  !pr pipe.py\nx\ny")):
+            result = await self.ask(chat=str(i), text=text, call=call,
+                                    valves=pipe.Preferences(preset="Autonome"))
+            self.assertIn("Publication désactivée", str(result))
+        await self.ask(chat="1", mid="a2", parent="a1", call=call)
+        self.assertEqual(self.connections, 0)
+        call.assert_not_awaited()
 
     async def test_attachment_continuation_after_reopening_ledger(self):
         call = AsyncMock(return_value=True)
