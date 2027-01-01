@@ -1,6 +1,8 @@
 """Simulate the confirmation and the version-pinned WebUI upload API."""
 
 import sys
+import io
+import zipfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -24,7 +26,7 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(process, False)
             self.assertIs(process_in_background, False)
             self.assertIsNone(background_tasks)
-            self.assertEqual(file.headers["content-type"], "text/plain")
+            self.assertEqual(file.headers["content-type"], "application/zip" if file.filename.lower().endswith(".zip") else "text/plain")
             payload = file.file.read()
             self.assertEqual(file.size, len(payload))
             self.saved.append((file.filename, payload))
@@ -58,6 +60,40 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.saved, [("example.py", "  x = 'été'  \r\n".encode())])
         await self.run_command("!export demo.md 1", answer)
         self.assertEqual(self.saved[-1][1], b"```\na\n```\n")
+
+    async def test_zip_contains_only_generated_names_and_preserves_bytes(self):
+        answer = "intro\n```Python ../../evil.py\r\né\r\n```\r\n~~~../../oops\nsecret\n~~~\n```patch\nx\n```"
+        result = await self.run_command("!export travail.ZIP", answer)
+        self.assertIn("Télécharger travail.ZIP", result)
+        self.confirm.assert_awaited_once_with("export", {
+            "fichier": "travail.ZIP", "source": "tous les blocs de code", "fichiers": "3", "octets": "13",
+        })
+        with zipfile.ZipFile(io.BytesIO(self.saved[0][1])) as archive:
+            self.assertEqual(archive.namelist(), ["bloc-01.py", "bloc-02.txt", "bloc-03.patch"])
+            self.assertEqual(archive.read("bloc-01.py"), "é\r\n".encode())
+            self.assertEqual(archive.read("bloc-02.txt"), b"secret\n")
+            self.assertIsNone(archive.testzip())
+
+    async def test_zip_rejects_invalid_or_oversized_sets(self):
+        for command, answer in (
+            ("!export a.zip 1", "~~~\na\n~~~"),
+            ("!export a.zip", "sans code"),
+            ("!export a.zip", "~~~\na\n~~~\n~~~\nb"),
+            ("!export a.zip", "~~~\n~~~"),
+            ("!export a.zip", "~~~\n\x00\n~~~"),
+            ("!export a.zip", "~~~\nx\n~~~\n" * (export.MAX_BLOCKS + 1)),
+            ("!export a.zip", ("~~~\n" + "é" * (export.MAX_BYTES // 4) + "\n~~~\n") * 2),
+        ):
+            self.assertNotIn("/api/", await self.run_command(command, answer))
+        self.confirm.assert_not_awaited()
+        self.upload.assert_not_awaited()
+
+    async def test_zip_created_only_after_explicit_confirmation(self):
+        self.confirm.return_value = False
+        with patch.object(export, "_archive") as archive:
+            self.assertIn("annulé", await self.run_command("!export a.zip", "~~~\nx\n~~~"))
+            archive.assert_not_called()
+        self.upload.assert_not_awaited()
 
     async def test_invalid_requests_never_confirm_or_upload(self):
         cases = [

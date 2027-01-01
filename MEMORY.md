@@ -11,9 +11,12 @@ Dans un dossier Open WebUI, les conversations du même propriétaire partagent l
 | `!memo recherche réunions Atlas` | Affiche jusqu’à huit notes partageant des mots avec la recherche. Les accents et la casse sont ignorés. |
 | `!memo supprimer identifiant` | Demande confirmation puis supprime cette note. |
 | `!memo export` | Demande confirmation puis affiche un bloc JSON à copier. Chaque entrée contient son identifiant, sa date UTC et son texte intégral. |
+| `!memo importer JSON` | Collez le bloc complet produit par `!memo export` après la commande, puis confirmez le dossier ou la conversation de destination. |
 | `!avec-memo Quand ont lieu les réunions Atlas ?` | Autorise l’utilisation des notes correspondantes pour répondre à cette question. |
 
 Chaque projet peut contenir 32 notes de 512 caractères. La recherche compte les mots distincts en commun et privilégie les notes récentes en cas d’égalité. Une demande avec mémoire sélectionne au maximum quatre extraits pour un total de 2 400 octets de JSON UTF-8. Sans correspondance, elle fournit zéro extrait.
+
+Pour transférer les notes, ouvrez le chat de destination et collez le JSON dans le message après `!memo importer`, sans pièce jointe. Les identifiants et les dates UTC sont conservés. Répéter l’import ajoute zéro note. Si plusieurs identifiants portent exactement le même texte, le projet conserve une seule copie importée de ce texte. Un identifiant déjà utilisé pour une note différente, un secret détecté, un document invalide ou un dépassement du quota annule toute la fusion. L’import accepte jusqu’à 112 Kio de JSON UTF-8 et 32 entrées.
 
 ## Stockage et confidentialité
 

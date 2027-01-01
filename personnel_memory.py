@@ -8,11 +8,13 @@ import secrets
 import sqlite3
 import unicodedata
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 
 Confirm = Callable[[str, dict[str, str]], Awaitable[bool]]
 Scope = tuple[str, str, str]
 MAX_NOTES = 32
 MAX_NOTE = 512
+MAX_IMPORT_BYTES = 112 * 1024
 MAX_QUERY = 4096
 MAX_CONTEXT_BYTES = 2400
 MAX_CONTEXT_NOTES = 4
@@ -25,6 +27,7 @@ _HELP = """**Mémoire du projet**
 - `!memo recherche mots` retrouve jusqu’à huit notes.
 - `!memo supprimer identifiant` supprime la note après confirmation.
 - `!memo export` affiche le JSON du projet après confirmation.
+- `!memo importer JSON` fusionne un export dans ce projet après confirmation.
 - `!avec-memo question` joint au modèle les notes pertinentes pour ce tour."""
 _SECRET = re.compile(
     r"-----BEGIN [^-\n]*PRIVATE KEY-----|"
@@ -109,16 +112,87 @@ async def _approved(confirm: Confirm | None, operation: str, fields: dict[str, s
         return False
 
 
+class _InvalidImport(ValueError):
+    """Fixed local messages safe to display."""
+
+
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _read_export(raw: str) -> list[dict[str, str]]:
+    if len(raw.encode("utf-8")) > MAX_IMPORT_BYTES:
+        raise _InvalidImport("Export trop volumineux.")
+    if raw.startswith("```json\n") and raw.endswith("\n```"):
+        raw = raw[8:-4]
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_keys)
+        if (not isinstance(data, dict) or set(data) != {"format", "version", "notes"}
+                or data["format"] != "personnel-memory" or type(data["version"]) is not int
+                or data["version"] != 1 or not isinstance(data["notes"], list)
+                or len(data["notes"]) > MAX_NOTES):
+            raise ValueError
+        ids = set()
+        for row in data["notes"]:
+            if (not isinstance(row, dict) or set(row) != {"id", "created", "text"}
+                    or not isinstance(row["id"], str) or not re.fullmatch(r"[a-f0-9]{16}", row["id"])
+                    or row["id"] in ids or not isinstance(row["created"], str)
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", row["created"])
+                    or not _valid_text(row["text"], MAX_NOTE) or not row["text"].strip()):
+                raise ValueError
+            datetime.fromisoformat(row["created"])
+            ids.add(row["id"])
+            if _SECRET.search(row["text"]):
+                raise _InvalidImport("Import refusé. Une note semble contenir un secret.")
+    except _InvalidImport:
+        raise
+    except (ValueError, RecursionError):
+        raise _InvalidImport("Export invalide. Un export personnel-memory version 1 est requis.") from None
+    return data["notes"]
+
+
+def _merge(db: sqlite3.Connection, scope: Scope, incoming: list[dict[str, str]]) -> int:
+    # Validate against current data after consent and while holding the write lock.
+    # The ledger supplies a dedicated connection for this turn.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        stored = _notes(db, scope)
+        by_id = {n["id"]: n for n in stored}
+        texts = {n["text"] for n in stored}
+        inserts = []
+        for n in incoming:
+            previous = by_id.get(n["id"])
+            if previous is not None and previous != n:
+                raise _InvalidImport("Import refusé. Un identifiant correspond à une note différente.")
+            if n["text"] not in texts:
+                texts.add(n["text"])
+                inserts.append((*scope, n["id"], n["created"], n["text"]))
+        if len(stored) + len(inserts) > MAX_NOTES:
+            raise _InvalidImport(f"Import refusé. Le projet dépasserait {MAX_NOTES} notes.")
+        db.executemany(
+            "INSERT INTO personnel_memory_v1 (owner_id, scope_kind, scope_id, id, created, note) "
+            "VALUES (?, ?, ?, ?, ?, ?)", inserts,
+        )
+    return len(inserts)
+
+
 async def command(db: sqlite3.Connection, uid: str, folder_id: str | None,
                   chat_id: str | None, text: str, confirm: Confirm | None) -> str:
     """Traite une commande utilisateur complète et renvoie une réponse WebUI locale."""
-    if not _valid_text(text, MAX_QUERY + 64):
+    if not _valid_text(text, MAX_IMPORT_BYTES + 64):
         return "Commande de mémoire invalide ou trop longue."
     parts = text.strip().split(maxsplit=2)
     if not parts or parts[0].casefold() != "!memo":
         return "Commande inconnue. Utilisez `!memo aide`."
     action = parts[1].casefold() if len(parts) >= 2 else "aide"
     arg = parts[2].strip() if len(parts) >= 3 else ""
+    if action != "importer" and len(text) > MAX_QUERY + 64:
+        return "Commande de mémoire trop longue."
     if action == "aide" and not arg:
         return _HELP
     scope = _scope(uid, folder_id, chat_id)
@@ -126,6 +200,16 @@ async def command(db: sqlite3.Connection, uid: str, folder_id: str | None,
         return "Mémoire indisponible. Le propriétaire et le dossier ou la conversation doivent être identifiés."
     _setup(db)
     fields = {"Portée": "dossier courant" if scope[1] == "folder" else "conversation courante"}
+    if action == "importer":
+        try:
+            incoming = _read_export(arg)
+            destination = {**fields, "Destination": scope[2], "Notes reçues": str(len(incoming))}
+            if not await _approved(confirm, "Importer la mémoire", destination):
+                return "Import annulé."
+            count = _merge(db, scope, incoming)
+        except _InvalidImport as error:
+            return str(error)
+        return f"Import terminé. Notes ajoutées : {count}."
     if action == "ajouter":
         if not _valid_text(arg, MAX_NOTE):
             return f"Une note doit contenir entre 1 et {MAX_NOTE} caractères."

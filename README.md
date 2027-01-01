@@ -25,11 +25,19 @@ The catalog must confirm the unique ID and handle. The conversation update must 
 
 Changing harness or Letta provider requires a new chat. The route guard binds the saved chat to its owner, folder instructions and destination. ACP replays the approved text history on each turn and supports no client tools. It never falls back to Letta. Independent sessions can still share backend-specific memories. Configure separate agent homes to separate trust domains.
 
+## Commands independent of the model
+
+`!etat` displays the configured profile, local permissions, notebook scope, and counts of turns with and without a confirmed end. It makes no health or provider API call. A model selection is a configuration value, not evidence that inference is available.
+
+`!github` lists public repositories configured for reads. For instance, send `!github Strange500/open-webui-letta-code pr 19` or `!github Strange500/nixos-config file main:flake.nix 1`. The current Web search setting must allow the query. Review the exact public request before it leaves WebUI. It uses the same restricted read routes as GitHubRead and renders paginated JSON without model interpretation. Use `!export lecture.json 1` to save a copy.
+
+`!web` now also works on ACP text chats. The operator-approved search and the transmission of untrusted excerpts to the agent are separate actions. The search service receives only the query on the first line. Declining the second action cannot recall a completed search.
+
 ## Local commands
 
 Local commands are omitted from subsequent model context, including quoted branch history. Open WebUI still stores them in the chat. The additional SQLite tables share the existing private state directory and backup lifetime. Deleting a chat does not delete the notebook, downloaded files, or backups. After a rollback to a version without local-command filtering, use fresh chats to avoid replaying local text.
 
-- `!memo ajouter Atlas utilise NixOS.` saves a note after confirmation. `!memo liste` and `!memo export` show local notes. Follow the latter with `!export notes.json 1` to save a JSON copy.
+- `!memo ajouter Atlas utilise NixOS.` saves a note after confirmation. `!memo liste` and `!memo export` show local notes. Follow the latter with `!export notes.json 1` to save a JSON copy. Use `!memo importer` with that JSON in a new project to restore it. Use `!export travail.zip` to collect code blocks as separate files.
 - `!avec-memo Quel système utilise Atlas ?` previews matching notes. Only the question, project instructions and selected excerpts go to a fresh session. The response is also omitted from later prompts. The provider may retain both.
 - `!lot` accepts a JSON array with one to three distinct public source files. Each item contains `path`, `old` and `new`. The user confirms the complete replacement set once. The isolated worker validates all occurrences, computes one combined diff, then runs the fixed test suite once. Use `!export correction.diff 1` to keep the diff. This requires the updated NixOS worker. A failed test can still produce a diff.
 - `!pr` stays disabled. Installation does not publish to GitHub or change permissions.

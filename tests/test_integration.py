@@ -15,6 +15,51 @@ class Routing(test_pipe.WebUIFixture):
         self.ok = AsyncMock(return_value=True)
         self.no = AsyncMock(return_value=False)
 
+    async def test_local_github_and_health_never_enter_model_history(self):
+        public = json.dumps({"untrusted_github_data": {"title": "```<tag>"},"page": 1})
+        with patch.dict(os.environ, PERSONNEL_GITHUB_REPOS="owner/repo"), \
+                patch.object(pipe, "github_read", AsyncMock(return_value=public)) as read:
+            self.assertIn("Letta", "".join(await self.ask(text="!état")))
+            await self.ask(chat="B", text="!github owner/repo pr 1", call=self.no)
+            await self.ask(chat="C", text="!github other/repo pr 2", call=self.ok)
+            await self.ask(chat="D", text="!github owner/repo pr 1", call=self.ok,
+                           valves=pipe.Preferences(web=False))
+            read.assert_not_awaited()
+            out = await self.ask(mid="a2", parent="a1", text="!github owner/repo pr 42", call=self.ok)
+            self.assertNotIn("<tag>", "".join(out))
+            self.assertEqual(read.await_args.args[0], dict(repo="owner/repo", action="pr", target="42", page=1))
+            self.assertEqual(self.connections, 0)
+            await self.ask(mid="a3", parent="a2", text="suite")
+            self.assertEqual([x[1] for x in self.inputs], ["suite"])
+
+    async def test_web_acp_separate_search_and_transmission_approvals(self):
+        sent = []
+        async def service(socket, prompt):
+            sent.append(prompt)
+            yield "ok"
+        with patch.dict(os.environ, PERSONNEL_ACP_SOCKET="/run/test.sock"), \
+                patch.object(pipe.extension("acp"), "stream", service), \
+                patch.object(pipe, "search_public", return_value=[{"url": "https://example.org"}]) as search:
+            for chat, decisions in [("A", [False]), ("B", [True, False]), ("C", [True, True])]:
+                await self.ask(chat=chat, profile="acp", text="!web WebUI\nquestion",
+                               call=AsyncMock(side_effect=decisions))
+            self.assertEqual(search.call_count, 2)
+            search.assert_called_with("WebUI")
+            self.assertEqual(len(sent), 1)
+            self.assertIn("https://example.org", sent[0])
+            self.assertFalse(self.connections)
+
+    async def test_recheck_source_after_confirmation(self):
+        async def change(_):
+            self.chats["A"]["ua1"]["content"] = "modifié"
+            return True
+
+        with patch.dict(os.environ, PERSONNEL_ACP_SOCKET="/run/test.sock"), \
+                patch.object(pipe.extension("acp"), "stream") as stream:
+            out = await self.ask(text="initial", profile="acp", call=change)
+            stream.assert_not_called()
+            self.assertIn("modifiée", "".join(out))
+
     async def test_memory_never_replayed_or_accidentally_reused(self):
         first = await self.ask(text="!mémo ajouter NixOS appartient au projet Delta", call=self.ok)
         self.assertIn("enregistrée", "".join(first))

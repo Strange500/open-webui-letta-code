@@ -66,3 +66,9 @@ Le gestionnaire de services lance une instance par connexion. Le lanceur doit re
 ## Vérification hors ligne
 
 Depuis la racine du dépôt, exécuter `PYTHONPATH=. python3 -B tests/test_acp.py -v`. L’agent simulé échange des messages avec le vrai client sur un socket Unix temporaire. Aucun compte ou modèle requis. Dans un environnement sans droit de créer un socket nommé, définir `ACP_TEST_SOCKETPAIR=1` pour tester les mêmes échanges sur une paire de sockets Unix déjà connectés. Seule l’ouverture par chemin est alors simulée.
+
+## Recherche et données locales
+
+La commande explicite `!web sujet` utilise le service de recherche du connecteur. La première confirmation couvre la recherche publique et la seconde couvre le texte envoyé à l’agent ACP. L’agent ne reçoit aucun outil de navigation. Un refus lors de la seconde confirmation ne peut pas annuler la recherche déjà effectuée.
+
+`!etat`, `!memo`, `!export`, `!github` et `!lot` restent traités par le connecteur, quel que soit le moteur. `!github` accède à l’API publique de GitHub après accord et `!lot` utilise l’atelier local. Leurs résultats restent hors du contexte ACP. Seule la demande explicite `!avec-memo` inclut les extraits choisis dans une session dédiée.

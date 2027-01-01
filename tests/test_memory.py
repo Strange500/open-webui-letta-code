@@ -105,6 +105,81 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         for q in ("", "avec dans des", "inconnu", "miel " * 2048):
             self.assertEqual("", memory.context(self.db, "ben", "projet", "chat1", q))
 
+    async def test_portable_roundtrip_import_and_duplicate_content(self):
+        await self.add("Échéance Atlas <jeudi>.")
+        block = await self.cmd("!memo export")
+        calls = []
+        async def consent(operation, fields):
+            calls.append((operation, fields))
+            return True
+        reply = await self.cmd("!memo importer " + block, folder="destination", confirm=consent)
+        self.assertIn("ajoutées : 1", reply)
+        self.assertEqual("destination", calls[0][1]["Destination"])
+        self.assertEqual(payload(block), payload(await self.cmd("!memo export", folder="destination")))
+        data = payload(block)
+        for alternate in (False, True):
+            if alternate:
+                data["notes"][0]["id"] = "ee" * 8
+            reply = await self.cmd("!memo importer " + json.dumps(data), folder="destination")
+            self.assertIn("ajoutées : 0", reply)
+        self.assertEqual([], payload(await self.cmd("!memo export", uid="other", folder="destination"))["notes"])
+        self.assertIn("annulé", await self.cmd("!memo importer " + block, folder=None, confirm=None))
+        self.assertEqual([], payload(await self.cmd("!memo export", folder=None))["notes"])
+
+    async def test_import_rejects_conflict_secrets_bad_shape_and_quota_as_a_unit(self):
+        await self.add("version à conserver")
+        stored = payload(await self.cmd("!memo export"))
+        original = stored["notes"][0]
+        fresh = {**original, "id": "ff" * 8, "text": "nouvelle note"}
+        conflicts = ({**original, "text": "collision"}, {**original, "created": "2001-01-01T00:00:00.000Z"},
+                     {**original, "created": "2023-02-31T12:00:00.000Z"},
+                     {**original, "text": "api_key: exemple"}, {**original, "extra": None},
+                     {**original, "text": "z" * 513}, {**original, "text": "  "}, fresh)
+        data = [{**stored, "notes": [fresh, n]} for n in conflicts]
+        rows = [{**fresh, "id": f"{i:016x}", "text": f"numéro {i}"} for i in range(32)]
+        data.extend([{**stored, "notes": rows}, {**stored, "notes": rows + [fresh]},
+                     {**stored, "version": True}, {**stored, "version": 1.0},
+                     {**stored, "format": "autre"}, {**stored, "owner_id": "victim"}])
+        raw_docs = [json.dumps(doc) for doc in data]
+        raw_docs.extend(['{"version":1,' + json.dumps(stored)[1:], "[" * 10000,
+                         '"' + "🐈" * (memory.MAX_IMPORT_BYTES // 4 + 1) + '"'])
+        for raw in raw_docs:
+            with self.subTest(raw=raw[:90]):
+                reply = await self.cmd("!memo importer " + raw)
+                self.assertNotIn("terminé", reply)
+                self.assertEqual(stored, payload(await self.cmd("!memo export")))
+
+    async def test_sql_failure_rolls_back_first_insert(self):
+        await self.add("origine A")
+        await self.add("origine B")
+        model = payload(await self.cmd("!memo export"))
+        model["notes"][1]["text"] = "échec simulé"
+        self.db.execute("""CREATE TEMP TRIGGER fail_second BEFORE INSERT ON personnel_memory_v1
+            WHEN NEW.note = 'échec simulé' BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.cmd("!memo importer " + json.dumps(model), folder="copie")
+        self.assertEqual([], payload(await self.cmd("!memo export", folder="copie"))["notes"])
+
+    async def test_concurrent_reimport_only_writes_once(self):
+        await self.add("origine")
+        block = await self.cmd("!memo export")
+        with tempfile.TemporaryDirectory() as folder:
+            filename = Path(folder) / "ledger.sqlite"
+            def run():
+                with closing(sqlite3.connect(filename)) as db:
+                    return asyncio.run(memory.command(db, "ben", "dest", "chat",
+                                                      "!memo importer " + block, approve))
+            replies = await asyncio.gather(*(asyncio.to_thread(run) for _ in range(4)))
+            self.assertEqual(1, sum("ajoutées : 1" in reply for reply in replies))
+            self.assertEqual(3, sum("ajoutées : 0" in reply for reply in replies))
+
+    async def test_maximum_export_can_be_reimported(self):
+        for i in range(memory.MAX_NOTES):
+            await self.add(f"{i:02}" + "<" * (memory.MAX_NOTE - 2))
+        block = await self.cmd("!memo export")
+        self.assertIn("ajoutées : 32", await self.cmd("!memo importer " + block, folder="copie"))
+        self.assertEqual(payload(block), payload(await self.cmd("!memo export", folder="copie")))
+
     async def test_concurrent_quota_and_persistence(self):
         with tempfile.TemporaryDirectory() as folder:
             filename = Path(folder) / "ledger.sqlite"

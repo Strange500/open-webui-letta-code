@@ -1508,7 +1508,7 @@ async def test_patch(args, call, status, message):
     return json.dumps(await run_patch(proposal, status), ensure_ascii=False)
 
 
-async def batch_patch(text, call, status):
+async def batch_patch(text, call, status, recheck=None):
     example = ('Envoyez `!lot` suivi d’un tableau JSON, un remplacement par fichier public '
                '(trois au maximum). Exemple\n\n'
                '```json\n[{"path":"pipe.py","old":"title: Personnel","new":"title: Démo"}]\n```')
@@ -1535,6 +1535,8 @@ async def batch_patch(text, call, status):
     refusal = await confirm(call, "Atelier", "Tester le lot hors ligne et conserver le diff",
                             fields, limit=9000)
     require(refusal is None, refusal or "Lot refusé.")
+    if recheck:
+        await recheck()
     result = await run_patch(proposal, status)
     # Choose a fence that cannot be terminated by the generated patch.
     fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", result["diff"])), default=0))
@@ -1980,7 +1982,7 @@ async def web_context(text, enabled, call, status, links=None):
     try:
         return await search(query, call, status, links=links)
     except Refused as exc:
-        raise Refused(f"{exc} Aucun message envoyé à Letta.") from None
+        raise Refused(f"{exc} Aucun message envoyé au modèle.") from None
 
 
 class Turn:
@@ -2312,10 +2314,14 @@ def extension(name):
     return module
 
 
-LOCAL = re.compile(r"^!(aide|memo|mémo|export|lot|avec-m[eé]mo)(?=\s|$)", re.I)
+LOCAL = re.compile(r"^!(aide|[eé]tat|github|memo|mémo|export|lot|avec-m[eé]mo)(?=\s|$)", re.I)
 NEW_CHAT = "Moteur, fournisseur ou projet différent. Ouvrez un nouveau chat."
 HELP = """**Commandes de Personnel**
 
+- `!etat` affiche le moteur, les permissions et les tours enregistrés.
+- `!github` liste les dépôts autorisés et les lectures publiques disponibles.
+- `!web sujet` lance une recherche publique après accord.
+- `!export travail.zip` regroupe les blocs de code de la réponse précédente.
 - `!memo aide` gère les notes locales du dossier ou du chat.
 - `!avec-memo question` propose de transmettre des notes pertinentes dans une session séparée.
 - `!export exemple.py 1` enregistre le premier bloc de code de la réponse précédente.
@@ -2367,9 +2373,9 @@ def acp_history(path):
     return [(e[0], e[1], e[2].strip()) if e[1] == "assistant" else e for e in path]
 
 
-async def acp_turn(ledger, mid, path, profile, status, call, recheck, *, notes=""):
+async def acp_turn(ledger, mid, path, profile, status, call, recheck, preferences, *, notes=""):
     require(not any(map(attachments, path)), "ACP accepte uniquement du texte. Aucun fichier transmis.")
-    require(not re.match(r"^!(web|pdf|dev|pr)(?:\s|$)", path[-1][2].lstrip(), re.I),
+    require(not re.match(r"^!(pdf|dev|pr)(?:\s|$)", path[-1][2].lstrip(), re.I),
             "Cette commande nécessite le profil Letta.")
     # Each ACP call replays plain text. Only attestations for completed
     # responses can authorize a prefix. Never replay a refused command,
@@ -2385,6 +2391,8 @@ async def acp_turn(ledger, mid, path, profile, status, call, recheck, *, notes="
         content = ("Consignes du projet, sans autorisation supplémentaire : "
                    + json.dumps(ledger.instructions, ensure_ascii=False) + "\n" + content)
     content += notes
+    if not notes:
+        content += await web_context(path[-1][2], preferences.web, call, status)
     require(len(content.encode()) <= 256 * 1024, "Contexte ACP trop volumineux.")
     refusal = await confirm(call, "ACP", "Transmettre le texte au service configuré", {
         "Agent": acp_label(), "Historique": f"{len(path) - 1} messages antérieurs",
@@ -2405,6 +2413,62 @@ async def acp_turn(ledger, mid, path, profile, status, call, recheck, *, notes="
     except adapter.AcpError as exc:
         raise Refused(str(exc)) from None
     ledger.complete(mid, acp_history(path), "".join(chunks).strip())
+
+
+def chat_summary(ledger, profile, preferences, path):
+    """Report only confirmed local facts. Do not query or print credentials."""
+    acp = acp_profile(profile)
+    if acp:
+        target = acp_label() + " (ACP)"
+    elif profile == "default":
+        target = "Letta · " + (os.getenv("PERSONNEL_DEFAULT_HANDLE") or "profil hérité")
+    else:
+        spec = catalog()[profile]
+        target = f"Letta · {spec['handle']} {spec['effort']}".strip()
+    completed, incomplete = ledger.db.execute(
+        """SELECT COUNT(CASE WHEN length(tip) >= 64 THEN 1 END),
+                  COUNT(CASE WHEN tip IS NULL OR tip='files:pending' THEN 1 END)
+           FROM turns WHERE chat=?""", (ledger.chat,)
+    ).fetchone()
+    files = any(map(attachments, path))
+    web = preferences.web and not files
+    lines = [
+        f"**Configuration de ce chat** · {target}",
+        f"Portée des notes · {'dossier' if ledger.folder_id else 'chat'}",
+        f"Historique hors commandes locales · {len(path) - 1} messages sur cette branche",
+        f"Tours enregistrés, toutes branches · {completed} terminés, {incomplete} sans fin confirmée",
+        "Permissions · " + ("pas d’outils client ACP" if acp else
+                            "analyse de pièces uniquement" if files else preferences.preset),
+        f"Recherche explicite · {'activée' if web else 'indisponible'}",
+        f"Dépôts publics configurés · {len(github_repos())}",
+        "Publication GitHub · désactivée",
+    ]
+    return "\n\n".join(lines)
+
+
+async def github_command(text, consent, status, preferences):
+    usage = ("Utilisation de `!github dépôt action cible [page]` avec les actions "
+             "`file`, `history`, `pulls`, `pr` ou `ci`.\n\nDépôts publics configurés\n\n"
+             + ("\n".join(f"- `{repo}`" for repo in github_repos()) or "Aucun"))
+    parts = text.split()
+    if len(parts) not in (3, 4):
+        return usage
+    repo, action, target = parts[:3]
+    page = parts[3] if len(parts) == 4 else "1"
+    require(preferences.web and re.fullmatch(r"[1-9][0-9]{0,2}", page),
+            "GitHub indisponible ou page invalide.")
+    args = dict(repo=repo, action=action, target=target, page=int(page))
+    require(github_allowed(args) and not PRIVATE_NAME.search(target),
+            "GitHub · cible publique non autorisée.")
+    require(await consent("Lecture publique sur api.github.com", {
+        "Dépôt": repo, "Action": action, "Cible": target, "Page": page,
+    }), "Lecture GitHub annulée.")
+    response = json.loads(await github_read(args, status))
+    # Keep untrusted repository text inert in Markdown and in WebUI's HTML renderer.
+    raw = json.dumps(response, indent=2, ensure_ascii=False).translate(
+        str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026", "`": "\\u0060"})
+    )
+    return "Données publiques GitHub · extraits paginés\n\n```json\n" + raw + "\n```"
 
 
 async def dispatch(ledger, agent, mid, path, profile, status, call, preferences, usage, *, source):
@@ -2453,13 +2517,21 @@ async def dispatch(ledger, agent, mid, path, profile, status, call, preferences,
 
         if command == "aide":
             yield HELP + ("" if acp_profile(profile) else
-                "\n\nLetta accepte aussi `!web`, `!pdf` et `!dev`. Publication GitHub désactivée.")
+                "\n\nLetta accepte aussi `!pdf` et `!dev`. Publication GitHub désactivée.")
+            return
+        if command == "etat":
+            yield chat_summary(ledger, profile, preferences, visible)
+            return
+        if command == "github":
+            require(not any(map(attachments, path)), "Ouvrez un chat texte pour GitHub.")
+            yield await github_command(tail, consent, status, preferences)
             return
         if command == "export":
             yield await extension("export").command(uid, chat, "!export " + tail, previous, consent)
             return
         if command == "lot":
-            yield await batch_patch(tail, call, status)
+            require(not any(map(attachments, path)), "Ouvrez un chat texte pour l’atelier.")
+            yield await batch_patch(tail, call, status, recheck)
             return
         scope = (ledger.db, uid, ledger.folder_id, chat)
         if command == "memo":
@@ -2477,7 +2549,7 @@ async def dispatch(ledger, agent, mid, path, profile, status, call, preferences,
         visible = [(path[-1][0], "user", tail)]
 
     if acp_profile(profile):
-        stream = acp_turn(ledger, mid, visible, profile, status, call, recheck, notes=notes)
+        stream = acp_turn(ledger, mid, visible, profile, status, call, recheck, preferences, notes=notes)
     else:
         stream = execute(ledger, agent, mid, visible, profile, status, call, preferences,
                          usage, source=source, notes=notes)
