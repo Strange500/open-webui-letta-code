@@ -456,6 +456,16 @@ class WebUIFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class Contract(WebUIFixture):
+    async def test_publication_command_disabled_before_letta(self):
+        call = AsyncMock(return_value=True)
+        for i, text in enumerate(("!pr", "  !pr pipe.py\nx\ny")):
+            result = await self.ask(chat=str(i), text=text, call=call,
+                                    valves=pipe.Preferences(preset="Autonome"))
+            self.assertIn("Publication désactivée", str(result))
+        await self.ask(chat="1", mid="a2", parent="a1", call=call)
+        self.assertEqual(self.connections, 0)
+        call.assert_not_awaited()
+
     async def test_attachment_continuation_after_reopening_ledger(self):
         call = AsyncMock(return_value=True)
         items = [self.upload(), self.upload("sample.md", "Résumé".encode())]

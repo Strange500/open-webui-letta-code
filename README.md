@@ -1,10 +1,43 @@
-# Open WebUI × Letta Code
+# Personnel on Open WebUI
 
-A server-side manifold Pipe for a **single-owner** installation with a persistent local agent named Personnel. The same agent and MemFS serve all five choices. Each saved WebUI chat gets a separate Letta conversation. No additional daemon, public listener, cloud API or provider credentials are needed in the Pipe.
+A single-owner Open WebUI Pipe with a local Letta Code adapter and an optional [ACP v1 adapter](ACP.md). Send `!aide` in a saved chat for local commands. Existing installations retain the five Letta profiles, agent and MemFS. The [project notebook](MEMORY.md) is separate from the model's own memory. [Text downloads](EXPORT.md) and [browser acceptance checks](E2E.md) work without changing the model configuration.
+
+## Provider and harness selection
+
+The operator selects external destinations. Chat parameters can only choose an advertised profile. The Pipe reads these service environment variables, which must contain **no credentials**.
+
+| Variable | Default and meaning |
+| --- | --- |
+| `PERSONNEL_HARNESS` | `letta` keeps the existing backend. `acp` uses only the configured ACP socket for `personnel.default`. |
+| `PERSONNEL_ACP_SOCKET` | Absent by default. In Letta mode an absolute path also enables `personnel.acp` for fresh text chats. |
+| `PERSONNEL_ACP_LABEL` | A short public service label. Change it when changing the provider behind the socket. |
+| `PERSONNEL_DEFAULT_HANDLE` | When set, the inherited Letta model must match this exact provider/model handle. Otherwise the legacy OpenAI GPT check applies. |
+| `PERSONNEL_BUILTINS` | `1` publishes the four existing OpenAI overrides. Set to `0` to remove them and restrict child model selection to inheritance. |
+| `PERSONNEL_MODELS` | JSON object of up to 24 extra Letta profiles, indexed by a stable local slug. Defaults to `{}`. |
+
+Example with **synthetic** catalog values. Replace them using an independently configured Letta provider.
+
+```json
+{"local":{"label":"Personnel local","id":"opaque-v2","handle":"local/family/model-v2","effort":""}}
+```
+
+The catalog must confirm the unique ID and handle. The conversation update must then confirm the exact handle and effort before the user message is submitted. An empty effort means the backend reports no effort. Letta owns authentication, and a profile cannot add a provider to Letta. Alternative providers use inherited child models only. They do not receive ChatGPT quota calls. Images remain subject to the existing verified model list. Test every new route without private data before using it.
+
+Changing harness or Letta provider requires a new chat. The route guard binds the saved chat to its owner, folder instructions and destination. ACP replays the approved text history on each turn and supports no client tools. It never falls back to Letta. Independent sessions can still share backend-specific memories. Configure separate agent homes to separate trust domains.
+
+## Local commands
+
+Local commands are omitted from subsequent model context, including quoted branch history. Open WebUI still stores them in the chat. The additional SQLite tables share the existing private state directory and backup lifetime. Deleting a chat does not delete the notebook, downloaded files, or backups. After a rollback to a version without local-command filtering, use fresh chats to avoid replaying local text.
+
+- `!memo ajouter Atlas utilise NixOS.` saves a note after confirmation. `!memo liste` and `!memo export` show local notes. Follow the latter with `!export notes.json 1` to save a JSON copy.
+- `!avec-memo Quel système utilise Atlas ?` previews matching notes. Only the question, project instructions and selected excerpts go to a fresh session. The response is also omitted from later prompts. The provider may retain both.
+- `!lot` accepts a JSON array with one to three distinct public source files. Each item contains `path`, `old` and `new`. The user confirms the complete replacement set once. The isolated worker validates all occurrences, computes one combined diff, then runs the fixed test suite once. Use `!export correction.diff 1` to keep the diff. This requires the updated NixOS worker. A failed test can still produce a diff.
+- `!pr` stays disabled. Installation does not publish to GitHub or change permissions.
+
 
 ## Nix package
 
-Run `nix build` to install the two Python sources and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks both files with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp, yarl, lxml, Pillow and Pydantic 2. Only the optional Linux PDF reader uses a separate packaged interpreter. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
+Run `nix build` to install the Python modules and the research worker definition into `result/share/open-webui-letta-code/`. The derivation checks the installed modules with Python's bytecode compiler. Open WebUI provides the runtime, aiohttp, yarl, lxml, Pillow and Pydantic 2. Only the optional Linux PDF reader uses a separate packaged interpreter. Run `nix flake check -L` to test the installed Pipe and registration hook against a loopback WebSocket server.
 
 Use `inputs.open-webui-letta-code.url = "github:Strange500/open-webui-letta-code";` and `inputs.open-webui-letta-code.inputs.nixpkgs.follows = "nixpkgs";` in a consuming flake. Reference `inputs.open-webui-letta-code.packages.${system}.default` for the package. Update just this input with `nix flake update open-webui-letta-code`. The flake exposes x86_64-linux and aarch64-linux outputs. CI exercises x86_64-linux, including the upstream Linux x86_64 wheel.
 
@@ -75,6 +108,69 @@ Start a saved owner message with `!dev` and request **TestPatch** for public cod
 The host provides isolation. Set `PERSONNEL_DEV_SOCKET` to an absolute, access-controlled Unix stream socket, `PERSONNEL_DEV_REVISION` to the pinned 40-hex commit and `PERSONNEL_DEV_FILES` to the space-separated allowlist. Omit these to disable. The worker must enforce the same policy independently. The Pipe sends one newline-terminated JSON object with `revision`, `path`, `old` (nonempty, unique) and `new` (each up to 1,200 printable characters including line breaks, no tabs). No command, user ID, source URL, credentials or runtime options are forwarded. The worker has 75 seconds to reply with a JSON line containing precisely `task` (32 lowercase hex), `revision`, `status` (passed, failed or timeout) and `diff` (single file, at most 16 KiB), or an error. The Pipe never retries. Exit status alone cannot establish the validity of untrusted tests.
 
 The WebUI status shows the artifact name. Inspect the authoritative file under `$DATA_DIR/personnel/patches/<revision>-<task>.diff` (private directory, mode 0600 files). Model replies can abbreviate or misquote it. Keep only the artifacts you need. Remove individual files by exact name as the service operator. Chat deletion does not purge these or backups. Disconnects and service failures can prevent receipt and storage. The worker must clean its own workspace independently.
+
+## Publication is disabled
+
+In a **new saved owner chat** with web reads enabled, send `!pr` alone. Expect
+“Publication désactivée” without a confirmation, model turn, worker job or
+GitHub request. Start a different chat afterwards. The command is local to
+WebUI. No Letta agent or child receives a publication tool. No preset, prompt,
+environment setting or uploaded file can enable writes. Existing `!dev`
+proposals and stored diffs do not authorize a PR.
+
+### Offline contract
+
+Run `PYTHONPATH=. python -B tests/test_publication.py -v` or the flake
+contract check. Only the test harness injects a broker. The broker module
+is excluded from the installed package and has no network client or
+credentials. The tests use synthetic public text, a worker socket pair, a
+temporary SQLite journal and a loopback HTTP GitHub double. No subscription,
+GitHub account or live workflow is involved.
+
+* The simulated command has three lines. The first is `!pr pipe.py`, followed
+  by one old and one new public literal. A host policy fixes the repository,
+  snapshot and file list. The public read list alone grants no writes.
+* Review the isolated TestPatch request first. A passing process is required
+  but cannot establish correctness. The second saved-chat dialog names the
+  repository, base SHA, new branch, file and line, exact replacement by
+  reference to the owner message, private diff file and SHA-256, test result,
+  draft PR text and CI impact. Inspect the complete artifact as described
+  above. Browser events can be logged, so this dialog contains no source text.
+  Its bound is 1,200 characters of compact JSON. Other approvals retain 384.
+* Only a fresh boolean approval within the existing deadline can proceed.
+  The Pipe rechecks owner, chat, folder, request and diff bytes. The simulated
+  broker independently matches a trusted single-use receipt and reconstructs
+  the new file from a fixed LF-terminated regular Python file. Ambiguous diffs
+  or different Git hunk formatting can be rejected. The digest covers the
+  whole request. It cannot authenticate a caller.
+* The contract uses [Git trees](https://docs.github.com/en/rest/git/trees),
+  a single-parent [commit](https://docs.github.com/en/rest/git/commits),
+  [ref creation](https://docs.github.com/en/rest/git/refs#create-a-reference)
+  under `personnel/` and a [draft PR](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+  to the reviewed main. No ref updates, force, deletion, merge, deployments,
+  protection changes or workflow writes. Creating a branch or draft PR can
+  still trigger CI. Review workflows and the secrets exposed to their jobs
+  before enabling any repository. Keep automatic deployment branches off limits.
+* A fresh run after interruption reconciles the deterministic branch and all
+  PR states against the journal. An existing matching open PR is returned.
+  Unknown or changed heads, closed PRs and ambiguous missing writes require
+  operator review. No automatic replay. On a real public PR use GitHubRead
+  `pr` then `ci` with its exact head SHA and inspect all pages. Failed or
+  incomplete checks never authorize another operation.
+
+### Host requirements before any activation
+
+The current worker only stages the pinned connector and returns a disposable
+task result to WebUI. It lacks a separate authenticated receipt channel and
+an isolated snapshot of the infrastructure repository. The simulator stands
+in for these missing components. A reviewed host integration would need an
+independent service outside WebUI, Letta and test sandboxes, a private durable
+journal, authenticated one-use approval delivery and separate repository
+policies (at most two). No write credential may enter those runtimes, the
+Nix store or a checkout. Require current main and matching branch heads.
+GitHub's ref and PR creation endpoints are separate and cannot atomically
+lock the base and head. Recheck both and reconcile any uncertainty manually.
+Until those prerequisites are met, keep the production broker absent.
 
 ## Permission presets
 

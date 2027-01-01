@@ -15,6 +15,9 @@
         target=$out/share/open-webui-letta-code
         install -Dm555 ${worker} "$target/read-pdf"
         install -Dm444 ${./pipe.py} "$target/pipe.py"
+        install -Dm444 ${./personnel_memory.py} "$target/personnel_memory.py"
+        install -Dm444 ${./personnel_export.py} "$target/personnel_export.py"
+        install -Dm444 ${./personnel_acp.py} "$target/personnel_acp.py"
         install -Dm444 ${./register.py} "$target/register.py"
         install -Dm444 ${./personnel-research.md} "$target/personnel-research.md"
         # WebUI loads Python source. Keep bytecode out of the installation.
@@ -35,6 +38,12 @@
         ${python}/bin/python -B ${./tests/test_pipe.py} -v
         export PERSONNEL_PDF_WORKER=$PYTHONPATH/read-pdf
         ${python}/bin/python -B ${./tests}/test_pdf.py -v
+        for suite in acp memory export integration; do
+          ${python}/bin/python -B ${./tests}/test_$suite.py -v
+        done
+        # The publication simulator is intentionally absent from the package.
+        cp ${./publication.py} "$TMPDIR/publication.py"
+        PYTHONPATH=$PYTHONPATH:$TMPDIR ${python}/bin/python -B ${./tests}/test_publication.py -v
         touch $out
       '';
     });
