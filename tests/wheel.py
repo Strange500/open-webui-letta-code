@@ -231,6 +231,10 @@ async def check_runtime(home, payload, fixture):
             port = sock.getsockname()[1]
         url = f"ws://127.0.0.1:{port}"
         pipe.URL = url + "/ws"
+        # Use the wheel's Node for subprocesses as well. A direct JS
+        # shebang would require /usr/bin/env and a host node on PATH.
+        env["LETTA_CODE_BIN"] = str(cli[0])
+        env["LETTA_CODE_BIN_ARGS_JSON"] = json.dumps([str(cli[1])])
         server = Popen(
             [
                 *cli,
