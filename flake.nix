@@ -38,7 +38,7 @@
         ${python}/bin/python -B ${./tests/test_pipe.py} -v
         export PERSONNEL_PDF_WORKER=$PYTHONPATH/read-pdf
         ${python}/bin/python -B ${./tests}/test_pdf.py -v
-        for suite in acp memory export integration; do
+        for suite in acp memory export integration mcp; do
           ${python}/bin/python -B ${./tests}/test_$suite.py -v
         done
         # The publication simulator is intentionally absent from the package.
@@ -46,6 +46,8 @@
         PYTHONPATH=$PYTHONPATH:$TMPDIR ${python}/bin/python -B ${./tests}/test_publication.py -v
         touch $out
       '';
+    } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+      runtime = import ./tests/runtime.nix {inherit pkgs python bridge;};
     });
   };
 }

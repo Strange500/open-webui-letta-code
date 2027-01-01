@@ -17,6 +17,8 @@ from contextlib import closing
 from subprocess import DEVNULL, Popen, check_output
 
 import pipe
+from provider_fixture import check_switch, local_provider
+from test_mcp import check_mcp
 
 
 async def status(label):
@@ -137,12 +139,21 @@ async def check_images(agent, home):
 
 
 async def run(home, payload):
+    async with local_provider() as fixture:
+        await check_runtime(home, payload, fixture)
+
+
+async def check_runtime(home, payload, fixture):
     cli = [payload / "bin/node", payload / "app/letta.js", "--backend", "local"]
     env = dict(
         HOME=str(home),
         PATH=os.environ["PATH"],
         DO_NOT_TRACK="1",
         LETTA_LOCAL_BACKEND_EXECUTOR="deterministic",
+        # Keep automatic local endpoint discovery away from host services.
+        OLLAMA_BASE_URL=fixture.url + "/unused",
+        LMSTUDIO_BASE_URL=fixture.url + "/unused",
+        LLAMA_CPP_BASE_URL=fixture.url + "/unused",
     )
     os.environ["CREDENTIALS_DIRECTORY"] = str(home)
     token = home / "letta-token"
@@ -163,6 +174,7 @@ async def run(home, payload):
             stderr=DEVNULL,
         )
     )["id"]
+    check_mcp(cli, env, agent)
     # Nonfunctional provider metadata solely for the bundled pi-ai catalog.
     auth = home / ".letta/lc-local-backend/providers/auth.json"
     auth.parent.mkdir(exist_ok=True)
@@ -196,7 +208,7 @@ async def run(home, payload):
     copy = home / "fixture"
     app = copy / "app/letta.js"
     fid, modules = upload_fixture(home)
-    for iteration in range(4):
+    for iteration in range(5):
         if iteration == 2:
             # Replace only the deterministic provider in a private copy. Keep the
             # actual tool runner, queue, listener and local backend unmodified.
@@ -211,11 +223,18 @@ async def run(home, payload):
             shutil.copyfile(payload / "app/letta.js", app)
             stub_responses(app)
             del env["LETTA_LOCAL_BACKEND_EXECUTOR"]
+        elif iteration == 4:
+            cli[1] = payload / "app/letta.js"
+            fixture.configure(auth)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         url = f"ws://127.0.0.1:{port}"
         pipe.URL = url + "/ws"
+        # Use the wheel's Node for subprocesses as well. A direct JS
+        # shebang would require /usr/bin/env and a host node on PATH.
+        env["LETTA_CODE_BIN"] = str(cli[0])
+        env["LETTA_CODE_BIN_ARGS_JSON"] = json.dumps([str(cli[1])])
         server = Popen(
             [
                 *cli,
@@ -239,6 +258,11 @@ async def run(home, payload):
                     if sock.connect_ex(("127.0.0.1", port)) == 0:
                         break
                 await asyncio.sleep(0.1)
+            if iteration == 0:
+                await check_switch(home, agent, fixture, status, initial=True)
+            if iteration == 4:
+                await check_switch(home, agent, fixture, status)
+                continue
             if iteration == 3:
                 await check_responses(agent)
                 await check_images(agent, home)
@@ -449,4 +473,4 @@ async def run(home, payload):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        asyncio.run(asyncio.wait_for(run(Path(tmp), Path(sys.argv[1]).resolve()), 240))
+        asyncio.run(asyncio.wait_for(run(Path(tmp), Path(sys.argv[1]).resolve()), 300))
